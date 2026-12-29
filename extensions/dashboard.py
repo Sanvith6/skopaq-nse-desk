@@ -331,7 +331,8 @@ def fetch_dashboard_snapshot() -> dict[str, Any]:
         if gross_losses > 0
         else ("INF" if gross_wins > 0 else "0.00")
     )
-    regime = get_current_regime()
+    # Non-blocking VIX regime lookup: Redis cache only (never call yfinance on /api/snapshot)
+    regime = get_current_regime(vix_fetcher=lambda: None)
     sector_exposure = [
         {
             "sector": sec,
@@ -376,7 +377,11 @@ def fetch_dashboard_snapshot() -> dict[str, Any]:
 
     stock_scorecards: list[dict[str, Any]] = []
     reports_dir = WFA_JSON_PATH.parent
-    packet_files = sorted(reports_dir.glob("context_packet_*.json"))
+    packet_files = sorted(
+        p
+        for p in reports_dir.glob("context_packet_*.json")
+        if len(p.stem) == len("context_packet_YYYY-MM-DD")
+    ) or sorted(reports_dir.glob("context_packet_*.json"))
     if packet_files:
         try:
             pkt = json.loads(packet_files[-1].read_text(encoding="utf-8"))
@@ -536,6 +541,11 @@ DASHBOARD_HTML = """<!doctype html>
     <div id="prop-list"></div>
     <h3>Stock Insights Scorecard (Latest Context Packet)</h3>
     <div id="stock-scorecards"></div>
+    <p class="muted" style="margin-top:6px;">
+      Note: Valuation metrics (P/E, P/B, 52W High, Next Earnings) come from yfinance
+      (indicative, 12h cached); quarterly Revenue, PAT &amp; Margins come strictly
+      from NSE XBRL filings.
+    </p>
     <h3>Closed Trade History (Net of NSE Charges)</h3>
     <div id="closed-pos"></div>
     <h3>Recent Risk Events &amp; Rejections</h3>

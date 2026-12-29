@@ -975,49 +975,128 @@ def run_walk_forward(
     }
 
 
-def _load_or_fetch_csv(ticker: str, cache_name: str, years: int) -> pd.DataFrame:
-    HISTORICAL_DIR.mkdir(parents=True, exist_ok=True)
-    csv_path = HISTORICAL_DIR / f"{cache_name}_{years}y.csv"
+def most_recent_completed_nse_day(ref_dt: Optional[datetime] = None) -> date:
+    """Return the most recent completed NSE trading day relative to IST (cutoff 16:00 IST)."""
+    from zoneinfo import ZoneInfo
+
     from extensions.nse_calendar import is_nse_trading_day
 
-    today = datetime.now(timezone.utc).date()
-    expected_dt = today - timedelta(days=1)
+    ist = ZoneInfo("Asia/Kolkata")
+    now_ist = (ref_dt or datetime.now(ist)).astimezone(ist)
+    cand = (
+        now_ist.date()
+        if (now_ist.hour, now_ist.minute) >= (16, 0)
+        else (now_ist.date() - timedelta(days=1))
+    )
     for _ in range(10):
-        if is_nse_trading_day(expected_dt):
-            break
-        expected_dt -= timedelta(days=1)
+        if is_nse_trading_day(cand):
+            return cand
+        cand -= timedelta(days=1)
+    return cand
+
+
+def sanitize_ohlcv_df(df: pd.DataFrame, last_completed_day: date) -> pd.DataFrame:
+    """Drop future/intraday bars (> last_completed_day) and rows with NaN/non-positive Close."""
+    if df is None or df.empty:
+        return pd.DataFrame()
+    work = df.copy()
+    dates = [
+        idx.date() if hasattr(idx, "date") else pd.to_datetime(idx).date()
+        for idx in work.index
+    ]
+    mask_date = pd.Series([d <= last_completed_day for d in dates], index=work.index)
+    close_num = pd.to_numeric(work["Close"], errors="coerce")
+    mask_close = close_num.notna() & (close_num > 0)
+    return work.loc[mask_date & mask_close]
+
+
+def _needs_csv_refresh(
+    existing_df: Optional[pd.DataFrame],
+    csv_path: Path,
+    ticker: str,
+    last_completed_day: date,
+) -> bool:
+    """Return True if cache is missing, stale, contains future bars, or mid-session ^NSEI bar."""
+    if existing_df is None or existing_df.empty:
+        return True
+    dates = [
+        idx.date() if hasattr(idx, "date") else pd.to_datetime(idx).date()
+        for idx in existing_df.index
+    ]
+    if any(d > last_completed_day for d in dates):
+        return True
+    last_dt = dates[-1]
+    if last_dt < last_completed_day:
+        return True
+    # Detect partial intraday cache written before 16:00 IST on last_completed_day
+    if "Volume" in existing_df.columns and ticker == "^NSEI":
+        last_vol = pd.to_numeric(existing_df["Volume"].iloc[-1], errors="coerce")
+        mtime_ist = datetime.fromtimestamp(csv_path.stat().st_mtime, tz=timezone.utc).astimezone(
+            __import__("zoneinfo").ZoneInfo("Asia/Kolkata")
+        )
+        if (
+            pd.isna(last_vol) or last_vol <= 0
+        ) and last_dt == last_completed_day and (
+            mtime_ist.date() == last_completed_day and (mtime_ist.hour, mtime_ist.minute) < (16, 0)
+        ):
+            return True
+    if csv_path.exists():
+        from zoneinfo import ZoneInfo
+
+        mtime_ist = datetime.fromtimestamp(csv_path.stat().st_mtime, tz=timezone.utc).astimezone(
+            ZoneInfo("Asia/Kolkata")
+        )
+        if (
+            last_dt == last_completed_day
+            and mtime_ist.date() == last_completed_day
+            and (mtime_ist.hour, mtime_ist.minute) < (16, 0)
+        ):
+            return True
+    return False
+
+
+def _load_or_fetch_csv(
+    ticker: str,
+    cache_name: str,
+    years: int,
+    *,
+    force_refresh: bool = False,
+) -> pd.DataFrame:
+    HISTORICAL_DIR.mkdir(parents=True, exist_ok=True)
+    csv_path = HISTORICAL_DIR / f"{cache_name}_{years}y.csv"
+    last_completed_day = most_recent_completed_nse_day()
 
     existing_df: Optional[pd.DataFrame] = None
     if csv_path.exists():
         existing_df = pd.read_csv(csv_path, index_col=0, parse_dates=True)
-        if existing_df is not None and not existing_df.empty:
-            idx_last = existing_df.index[-1]
-            last_dt = (
-                idx_last.date()
-                if hasattr(idx_last, "date")
-                else pd.to_datetime(idx_last).date()
-            )
-            if last_dt >= expected_dt:
-                return existing_df
+        if not force_refresh and not _needs_csv_refresh(
+            existing_df, csv_path, ticker, last_completed_day
+        ):
+            return sanitize_ohlcv_df(existing_df, last_completed_day)
 
     try:
         import yfinance as yf
 
-        start = today - timedelta(days=int(years * 365 + 30))
-        end_excl = today + timedelta(days=1)
+        start = last_completed_day - timedelta(days=int(years * 365 + 30))
+        end_excl = last_completed_day + timedelta(days=1)
         df = yf.Ticker(ticker).history(
             start=start.isoformat(),
             end=end_excl.isoformat(),
             interval="1d",
             auto_adjust=False,
         )
-        if df is not None and not df.empty:
-            df.to_csv(csv_path)
-            return df
+        cleaned = sanitize_ohlcv_df(df, last_completed_day)
+        if not cleaned.empty:
+            cleaned.to_csv(csv_path)
+            return cleaned
     except Exception:
         pass
 
-    return existing_df if existing_df is not None else pd.DataFrame()
+    return (
+        sanitize_ohlcv_df(existing_df, last_completed_day)
+        if existing_df is not None
+        else pd.DataFrame()
+    )
 
 
 def load_market_data(

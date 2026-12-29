@@ -197,14 +197,24 @@ def check_infra_and_dashboard_liveness(*, db_dsn: str, redis_url: str) -> Watchd
     if not rclient.ping():
         return WatchdogCheck("Dashboard & Infra Liveness", False, "Redis PING failed")
 
-    resp = requests.get(DEFAULT_DASHBOARD_URL, timeout=2)
-    if resp.status_code != 200:
-        return WatchdogCheck(
-            "Dashboard & Infra Liveness",
-            False,
-            f"Dashboard HTTP {resp.status_code}",
-        )
-    return WatchdogCheck("Dashboard & Infra Liveness", True, "Postgres, Redis & Dashboard OK")
+    last_err: Optional[str] = None
+    for attempt in range(3):  # 1 initial try + 2 retries (1s backoff)
+        try:
+            resp = requests.get(DEFAULT_DASHBOARD_URL, timeout=5)
+            if resp.status_code == 200:
+                return WatchdogCheck(
+                    "Dashboard & Infra Liveness",
+                    True,
+                    "Postgres, Redis & Dashboard OK",
+                )
+            last_err = f"Dashboard HTTP {resp.status_code}"
+        except requests.RequestException as exc:
+            last_err = f"Dashboard unreachable: {type(exc).__name__}"
+        if attempt < 2:
+            import time as _time
+
+            _time.sleep(1.0)
+    return WatchdogCheck("Dashboard & Infra Liveness", False, last_err or "Dashboard check failed")
 
 
 def run_watchdog(

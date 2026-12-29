@@ -178,3 +178,50 @@ def test_ingest_directory_upserts_and_cleans_up(tmp_path: Path) -> None:
                     (TEST_SYMBOL,),
                 )
             conn.commit()
+
+
+SAMPLE_BANKING_XBRL_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<xbrli:xbrl
+    xmlns:xbrli="http://www.xbrl.org/2003/instance"
+    xmlns:in-bse-fin="http://www.bseindia.com/xbrl/fin/2020-03-31/in-bse-fin">
+  <xbrli:context id="OneD">
+    <xbrli:entity>
+      <xbrli:identifier scheme="http://www.nseindia.com">TSTBANK</xbrli:identifier>
+    </xbrli:entity>
+    <xbrli:period>
+      <xbrli:startDate>2026-07-01</xbrli:startDate>
+      <xbrli:endDate>2026-09-30</xbrli:endDate>
+    </xbrli:period>
+  </xbrli:context>
+  <xbrli:context id="OneI">
+    <xbrli:entity>
+      <xbrli:identifier scheme="http://www.nseindia.com">TSTBANK</xbrli:identifier>
+    </xbrli:entity>
+    <xbrli:period>
+      <xbrli:instant>2026-09-30</xbrli:instant>
+    </xbrli:period>
+  </xbrli:context>
+  <in-bse-fin:InterestEarned
+      contextRef="OneD" unitRef="INR" decimals="0"
+  >85000000000.50</in-bse-fin:InterestEarned>
+  <in-bse-fin:NetProfitLossForPeriod
+      contextRef="OneD" unitRef="INR" decimals="0"
+  >16500000000.25</in-bse-fin:NetProfitLossForPeriod>
+</xbrli:xbrl>
+"""
+
+
+def test_parse_banking_xbrl_maps_interest_earned_and_keeps_ebitda_null(tmp_path: Path) -> None:
+    xml_path = tmp_path / "TSTBANK_Q2FY27.xml"
+    xml_path.write_text(SAMPLE_BANKING_XBRL_XML, encoding="utf-8")
+
+    record = parse_xbrl_file(xml_path, is_consolidated=True)
+
+    assert record.symbol == "TSTBANK"
+    assert record.period_end == date(2026, 9, 30)
+    assert record.revenue == Decimal("85000000000.50")
+    assert record.pat == Decimal("16500000000.25")
+    assert record.ebitda is None
+    assert record.filing_available_at is not None
+    assert record.raw_facts.get("taxonomy") == "BANKING"
+

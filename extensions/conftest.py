@@ -72,6 +72,7 @@ if _extract_db_name(TEST_DB_DSN) == LIVE_DB_NAME:
     )
 
 os.environ["DB_DSN"] = TEST_DB_DSN
+os.environ["DATABASE_URL"] = TEST_DB_DSN
 _ensure_test_db_exists(TEST_DB_DSN)
 
 

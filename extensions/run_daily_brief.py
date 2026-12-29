@@ -30,8 +30,11 @@ if str(REPO_ROOT) not in sys.path:
 from extensions.approval_cli import enqueue_proposal  # noqa: E402
 from extensions.backtest_wfa import (  # noqa: E402
     Bar,
+    _needs_csv_refresh,
     compute_momentum_score,
     is_nsei_regime_bullish,
+    most_recent_completed_nse_day,
+    sanitize_ohlcv_df,
 )
 from extensions.catalyst_worker import (  # noqa: E402
     DEFAULT_DB_DSN,
@@ -47,7 +50,6 @@ from extensions.data_mcp_server import (  # noqa: E402
 )
 from extensions.fundamental_insights import build_stock_scorecard  # noqa: E402
 from extensions.notifier import _deliver  # noqa: E402
-from extensions.nse_calendar import is_nse_trading_day  # noqa: E402
 from extensions.paper_ledger import PaperLedger  # noqa: E402
 from extensions.regime_guard import get_current_regime  # noqa: E402
 
@@ -88,17 +90,8 @@ def has_llm_api_key() -> bool:
 
 
 def _most_recent_completed_nse_day(ref_dt: Optional[datetime] = None) -> date:
-    """Return the most recent completed NSE trading day relative to IST."""
-    now_ist = (ref_dt or datetime.now(IST)).astimezone(IST)
-    # Before 16:00 IST today's session hasn't closed yet; step back to yesterday.
-    cand = now_ist.date() if (now_ist.hour, now_ist.minute) >= (16, 0) else (
-        now_ist.date() - timedelta(days=1)
-    )
-    for _ in range(10):
-        if is_nse_trading_day(cand):
-            return cand
-        cand -= timedelta(days=1)
-    return cand
+    """Return the most recent completed NSE trading day relative to IST (16:00 cutoff)."""
+    return most_recent_completed_nse_day(ref_dt)
 
 
 def _ensure_fresh_csv(
@@ -108,50 +101,42 @@ def _ensure_fresh_csv(
     years: int = 3,
     hist_dir: Optional[Path] = None,
 ) -> tuple[Optional[Path], bool]:
-    """Return (csv_path, data_stale). Refreshes via yfinance if behind latest NSE close."""
+    """Return (csv_path, data_stale). Refreshes via yfinance strictly through completed EOD."""
     target_dir = hist_dir or (REPO_ROOT / "data" / "historical")
     target_dir.mkdir(parents=True, exist_ok=True)
     candidates = sorted(target_dir.glob(f"{cache_name}_*.csv"))
     csv_path = candidates[-1] if candidates else (target_dir / f"{cache_name}_{years}y.csv")
-    expected_dt = _most_recent_completed_nse_day()
+    last_completed_day = _most_recent_completed_nse_day()
 
     import pandas as pd
 
-    last_dt: Optional[date] = None
+    df_existing: Optional[pd.DataFrame] = None
     if csv_path.exists():
         try:
             df_existing = pd.read_csv(csv_path, index_col=0, parse_dates=True)
-            if df_existing is not None and not df_existing.empty:
-                idx_last = df_existing.index[-1]
-                last_dt = (
-                    idx_last.date()
-                    if hasattr(idx_last, "date")
-                    else pd.to_datetime(idx_last).date()
-                )
         except Exception:
-            last_dt = None
+            df_existing = None
 
-    if last_dt is not None and last_dt >= expected_dt:
+    if not _needs_csv_refresh(df_existing, csv_path, ticker, last_completed_day):
         return csv_path, False
 
-    # Attempt fallback refresh via yfinance (exclusive end date = today + 1 day)
     try:
         import yfinance as yf
 
-        today_ist = datetime.now(IST).date()
-        start = today_ist - timedelta(days=int(years * 365 + 30))
-        end_excl = today_ist + timedelta(days=1)
+        start = last_completed_day - timedelta(days=int(years * 365 + 30))
+        end_excl = last_completed_day + timedelta(days=1)
         df_new = yf.Ticker(ticker).history(
             start=start.isoformat(),
             end=end_excl.isoformat(),
             interval="1d",
             auto_adjust=False,
         )
-        if df_new is not None and not df_new.empty:
-            df_new.to_csv(csv_path)
-            idx_new = df_new.index[-1]
+        cleaned = sanitize_ohlcv_df(df_new, last_completed_day)
+        if not cleaned.empty:
+            cleaned.to_csv(csv_path)
+            idx_new = cleaned.index[-1]
             new_dt = idx_new.date() if hasattr(idx_new, "date") else pd.to_datetime(idx_new).date()
-            return csv_path, (new_dt < expected_dt)
+            return csv_path, (new_dt < last_completed_day)
     except Exception:
         pass
 
@@ -271,11 +256,13 @@ def write_antigravity_context_packet(
     vix_info: dict[str, Any],
     scorecards_by_sym: Optional[dict[str, Any]] = None,
     reports_dir: Optional[Path] = None,
+    filename_suffix: Optional[str] = None,
 ) -> Path:
     """Write deterministic context packet JSON for Antigravity reasoning."""
     rdir = reports_dir or REPORTS_DIR
     rdir.mkdir(parents=True, exist_ok=True)
-    out_path = rdir / f"context_packet_{trade_date}.json"
+    suffix = f"_{filename_suffix.upper()}" if filename_suffix else ""
+    out_path = rdir / f"context_packet_{trade_date}{suffix}.json"
     packet = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "trade_date": trade_date,
@@ -515,6 +502,9 @@ def render_symbol_section(
     return "\n".join(lines)
 
 
+DEFAULT_WATCHLIST = "RELIANCE,TCS,INFY,HDFCBANK,ICICIBANK"
+
+
 def parse_symbols(raw: str) -> list[str]:
     return [s.strip().upper() for s in raw.split(",") if s.strip()]
 
@@ -526,8 +516,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--symbols",
         type=str,
-        default="RELIANCE",
-        help="Comma-separated NSE symbols (default: RELIANCE)",
+        default=None,
+        help=f"Comma-separated NSE symbols (default: {DEFAULT_WATCHLIST})",
+    )
+    parser.add_argument(
+        "--symbol",
+        type=str,
+        default=None,
+        help="Single NSE symbol override (writes context_packet_YYYY-MM-DD_<SYM>.json).",
     )
     parser.add_argument(
         "--skip-crawl",
@@ -556,10 +552,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[list[str]] = None) -> int:
     load_dotenv(REPO_ROOT / ".env", override=False)
     args = build_arg_parser().parse_args(argv)
-    symbols = parse_symbols(args.symbols)
+    explicit_single = bool(args.symbol and args.symbol.strip())
+    if explicit_single:
+        symbols = parse_symbols(args.symbol)
+    elif args.symbols is not None:
+        symbols = parse_symbols(args.symbols)
+    else:
+        symbols = parse_symbols(DEFAULT_WATCHLIST)
     if not symbols:
         print("No valid symbols provided.", file=sys.stderr)
         return 1
+    packet_suffix = (
+        symbols[0]
+        if (explicit_single or (args.symbols is not None and len(symbols) == 1))
+        else None
+    )
 
     db_dsn = os.environ.get("DB_DSN", DEFAULT_DB_DSN)
     now_utc = datetime.now(timezone.utc)
@@ -621,10 +628,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             technicals_by_sym=tech_map,
             vix_info=vix_info,
             scorecards_by_sym=scorecard_map,
+            filename_suffix=packet_suffix,
         )
+        sym_word = "symbol" if len(symbols) == 1 else "symbols"
         _deliver(
             f"[CONTEXT PACKET READY] Antigravity brain packet written for "
-            f"{', '.join(symbols)}: {packet_path.name} "
+            f"{len(symbols)} {sym_word} ({', '.join(symbols)}): {packet_path.name} "
             f"(VIX={reg.regime} {reg.vix_value})."
         )
         print(f"Context packet written to: {packet_path}")

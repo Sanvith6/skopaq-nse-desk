@@ -109,6 +109,16 @@ def to_decimal(value: Any, quant: Decimal) -> Optional[Decimal]:
     return dec.quantize(quant, rounding=ROUND_HALF_UP)
 
 
+def _extract_raw_fact(raw_facts: dict[str, Any], key: str) -> Any:
+    """Extract scalar value from nse_xbrl raw_facts (handles {'OneD': val} nesting)."""
+    val = raw_facts.get(key)
+    if isinstance(val, dict):
+        if "OneD" in val:
+            return val["OneD"]
+        return next(iter(val.values()), None)
+    return val
+
+
 def parse_xbrl_file(path: Path, *, is_consolidated: bool = True) -> FinancialRecord:
     """Parse a local XBRL XML file offline into a FinancialRecord."""
     symbol = extract_symbol_from_filename(path)
@@ -129,13 +139,33 @@ def parse_xbrl_file(path: Path, *, is_consolidated: bool = True) -> FinancialRec
     est_date = result.period_end + timedelta(days=45)
     filing_available_at = datetime(est_date.year, est_date.month, est_date.day, tzinfo=timezone.utc)
 
+    # Support NSE Banking taxonomy tags cleanly when Ind AS tags are absent.
+    # Banks report InterestEarned / TotalIncome instead of RevenueFromOperations
+    # and do not report industrial EBITDA (ebitda stays NULL).
+    rev_val = result.q_revenue
+    pat_val = result.q_pat
+    ebitda_val = result.q_ebitda
+    if rev_val is None:
+        for bank_key in ("InterestEarned", "TotalIncome"):
+            cand = _extract_raw_fact(raw_facts, bank_key)
+            if cand is not None:
+                rev_val = cand
+                raw_facts["taxonomy"] = "BANKING"
+                break
+    if pat_val is None:
+        for pat_key in ("NetProfitLossForPeriod", "ProfitLossForPeriod"):
+            cand = _extract_raw_fact(raw_facts, pat_key)
+            if cand is not None:
+                pat_val = cand
+                break
+
     return FinancialRecord(
         symbol=symbol,
         period_end=result.period_end,
         is_consolidated=is_consolidated,
-        revenue=to_decimal(result.q_revenue, MONEY_QUANT),
-        pat=to_decimal(result.q_pat, MONEY_QUANT),
-        ebitda=to_decimal(result.q_ebitda, MONEY_QUANT),
+        revenue=to_decimal(rev_val, MONEY_QUANT),
+        pat=to_decimal(pat_val, MONEY_QUANT),
+        ebitda=to_decimal(ebitda_val, MONEY_QUANT),
         total_assets=to_decimal(result.bs_total_assets, MONEY_QUANT),
         debt_equity_ratio=to_decimal(result.debt_equity_ratio, RATIO_QUANT),
         raw_facts=raw_facts,

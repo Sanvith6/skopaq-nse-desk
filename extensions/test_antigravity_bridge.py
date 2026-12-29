@@ -13,9 +13,11 @@ import pytest
 from extensions.regime_guard import classify_vix_regime
 from extensions.risk_cage import DEFAULT_DB_DSN
 from extensions.run_daily_brief import (
+    DEFAULT_WATCHLIST,
     _compute_symbol_technicals,
     write_antigravity_context_packet,
 )
+from extensions.run_daily_brief import main as brief_main
 from extensions.submit_analysis import submit_analysis_payload
 
 TEST_PREFIX = "TSTAG"
@@ -114,4 +116,117 @@ def test_symbol_technicals_include_adv_and_as_of_date() -> None:
     assert tech["data_as_of_date"]
     assert len(tech["data_as_of_date"]) == 10
     assert tech["data_stale"] is False
+
+
+def test_default_brief_writes_full_watchlist_and_single_symbol_uses_suffix(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import extensions.run_daily_brief as rdb
+    from extensions.regime_guard import classify_vix_regime
+
+    expected_syms = [s.strip() for s in DEFAULT_WATCHLIST.split(",")]
+    monkeypatch.setattr(rdb, "REPORTS_DIR", tmp_path)
+    monkeypatch.setattr(
+        rdb,
+        "get_verified_financials",
+        lambda sym, quarters=4: {"symbol": sym, "quarters_returned": 0, "records": []},
+    )
+    monkeypatch.setattr(
+        rdb,
+        "get_fresh_catalysts",
+        lambda sym, max_age_hours=72, limit=10: {"symbol": sym, "count": 0, "items": []},
+    )
+    monkeypatch.setattr(
+        rdb,
+        "get_past_lessons",
+        lambda sym, limit=5: {"symbol": sym, "symbol_lessons": [], "global_loss_lessons": []},
+    )
+    monkeypatch.setattr(
+        rdb,
+        "_compute_symbol_technicals",
+        lambda sym, refresh_csv=True: {
+            "available": True,
+            "last_close": "1000.00",
+            "atr_14": "20.00",
+            "adv_20d_inr": "500000000.00",
+            "adv_20d_crore": "50.00",
+            "data_as_of_date": "2026-12-29",
+            "momentum_score_63d": "0.5000",
+        },
+    )
+    monkeypatch.setattr(
+        rdb,
+        "_compute_nsei_regime_status",
+        lambda refresh_csv=True: {
+            "available": True,
+            "last_close": "25300.00",
+            "bullish_sma200": True,
+        },
+    )
+    monkeypatch.setattr(
+        rdb,
+        "build_stock_scorecard",
+        lambda sym, **kw: {"symbol": sym, "overall_grade": "NO_DATA", "xbrl": {}, "valuation": {}},
+    )
+    monkeypatch.setattr(rdb, "get_current_regime", lambda: classify_vix_regime(Decimal("13.10")))
+    delivered: list[str] = []
+    monkeypatch.setattr(rdb, "_deliver", lambda msg: delivered.append(msg))
+
+    rc_full = brief_main(["--brain", "antigravity", "--skip-crawl"])
+    assert rc_full == 0
+    full_files = list(tmp_path.glob("context_packet_????-??-??.json"))
+    assert len(full_files) == 1
+    full_pkt = json.loads(full_files[0].read_text(encoding="utf-8"))
+    assert list(full_pkt["symbols"].keys()) == expected_syms
+    assert len(full_pkt["symbols"]) == 5
+    for sym in expected_syms:
+        assert full_pkt["symbols"][sym]["scorecard"]["symbol"] == sym
+    assert "5 symbols" in delivered[-1]
+
+    # Single-symbol override must write to *_TCS.json and leave full packet untouched
+    rc_single = brief_main(["--brain", "antigravity", "--skip-crawl", "--symbol", "TCS"])
+    assert rc_single == 0
+    single_files = list(tmp_path.glob("context_packet_????-??-??_TCS.json"))
+    assert len(single_files) == 1
+    single_pkt = json.loads(single_files[0].read_text(encoding="utf-8"))
+    assert list(single_pkt["symbols"].keys()) == ["TCS"]
+    assert len(json.loads(full_files[0].read_text(encoding="utf-8"))["symbols"]) == 5
+
+
+def test_completed_nse_day_cutoff_and_csv_sanitizer() -> None:
+    from datetime import date, datetime
+    from zoneinfo import ZoneInfo
+
+    import pandas as pd
+
+    from extensions.backtest_wfa import most_recent_completed_nse_day, sanitize_ohlcv_df
+
+    ist = ZoneInfo("Asia/Kolkata")
+    # Tuesday 2026-12-29 at 11:00 IST -> must return Monday 2026-12-28
+    assert most_recent_completed_nse_day(datetime(2026, 12, 29, 11, 0, tzinfo=ist)) == date(
+        2026, 12, 28
+    )
+    # Tuesday 2026-12-29 at 16:15 IST -> must return Tuesday 2026-12-29
+    assert most_recent_completed_nse_day(datetime(2026, 12, 29, 16, 15, tzinfo=ist)) == date(
+        2026, 12, 29
+    )
+
+    df = pd.DataFrame(
+        {
+            "Open": [100.0, 101.0, 102.0, 103.0],
+            "High": [101.0, 102.0, 103.0, 104.0],
+            "Low": [99.0, 100.0, 101.0, 102.0],
+            "Close": [100.5, float("nan"), 0.0, 103.5],
+            "Volume": [1000, 1000, 1000, 1000],
+        },
+        index=pd.to_datetime(
+            ["2026-12-28", "2026-12-28", "2026-12-28", "2026-12-29"]
+        ),
+    )
+    cleaned = sanitize_ohlcv_df(df, date(2026, 12, 28))
+    assert len(cleaned) == 1
+    assert cleaned["Close"].iloc[0] == 100.5
+
+
 
