@@ -306,5 +306,22 @@ def get_past_lessons(symbol: str, limit: int = 5) -> dict[str, Any]:
     }
 
 
+@mcp.tool()
+def get_beginner_stock_scorecard(symbol: str) -> dict[str, Any]:
+    """Return read-only beginner-friendly fundamental, valuation & event-risk scorecard."""
+    from extensions.fundamental_insights import build_stock_scorecard
+
+    sym = symbol.strip().upper()
+    if not sym:
+        return {
+            "symbol": "",
+            "overall_grade": "NO_DATA",
+            "xbrl": {"status": "NO_XBRL_DATA"},
+            "valuation": {},
+            "pillars": {},
+        }
+    return build_stock_scorecard(sym, db_dsn=_get_db_dsn())
+
+
 if __name__ == "__main__":
     mcp.run()

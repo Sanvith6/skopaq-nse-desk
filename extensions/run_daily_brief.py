@@ -45,6 +45,7 @@ from extensions.data_mcp_server import (  # noqa: E402
     get_past_lessons,
     get_verified_financials,
 )
+from extensions.fundamental_insights import build_stock_scorecard  # noqa: E402
 from extensions.notifier import _deliver  # noqa: E402
 from extensions.nse_calendar import is_nse_trading_day  # noqa: E402
 from extensions.paper_ledger import PaperLedger  # noqa: E402
@@ -268,6 +269,7 @@ def write_antigravity_context_packet(
     lessons_by_sym: dict[str, Any],
     technicals_by_sym: dict[str, Any],
     vix_info: dict[str, Any],
+    scorecards_by_sym: Optional[dict[str, Any]] = None,
     reports_dir: Optional[Path] = None,
 ) -> Path:
     """Write deterministic context packet JSON for Antigravity reasoning."""
@@ -286,6 +288,7 @@ def write_antigravity_context_packet(
                 "catalysts": catalysts_by_sym.get(sym, {}),
                 "past_lessons": lessons_by_sym.get(sym, {}),
                 "technicals": technicals_by_sym.get(sym, {}),
+                "scorecard": (scorecards_by_sym or {}).get(sym, {}),
             }
             for sym in symbols
         },
@@ -590,6 +593,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         for rank_idx, (s, _sc) in enumerate(ranked_syms, 1):
             tech_map[s]["momentum_rank"] = rank_idx
+        nsei_status = _compute_nsei_regime_status()
+        scorecard_map = {
+            sym: build_stock_scorecard(
+                sym,
+                db_dsn=db_dsn,
+                technicals=tech_map.get(sym),
+                nsei_bullish=nsei_status.get("bullish_sma200"),
+            )
+            for sym in symbols
+        }
         reg = get_current_regime()
         vix_info = {
             "regime": reg.regime,
@@ -597,7 +610,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "risk_multiplier": str(reg.risk_multiplier),
             "min_rr": str(reg.min_rr),
             "source": reg.source,
-            "nsei_regime": _compute_nsei_regime_status(),
+            "nsei_regime": nsei_status,
         }
         packet_path = write_antigravity_context_packet(
             trade_date=trade_date,
@@ -607,6 +620,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             lessons_by_sym=les_map,
             technicals_by_sym=tech_map,
             vix_info=vix_info,
+            scorecards_by_sym=scorecard_map,
         )
         _deliver(
             f"[CONTEXT PACKET READY] Antigravity brain packet written for "

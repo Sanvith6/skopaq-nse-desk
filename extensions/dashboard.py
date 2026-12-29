@@ -374,6 +374,37 @@ def fetch_dashboard_snapshot() -> dict[str, Any]:
     except Exception:
         grad_met, grad_total = 0, 7
 
+    stock_scorecards: list[dict[str, Any]] = []
+    reports_dir = WFA_JSON_PATH.parent
+    packet_files = sorted(reports_dir.glob("context_packet_*.json"))
+    if packet_files:
+        try:
+            pkt = json.loads(packet_files[-1].read_text(encoding="utf-8"))
+            for sym, entry in (pkt.get("symbols") or {}).items():
+                sc = (entry or {}).get("scorecard") or {}
+                tech = (entry or {}).get("technicals") or {}
+                xbrl = sc.get("xbrl") or {}
+                val = sc.get("valuation") or {}
+                stock_scorecards.append(
+                    {
+                        "symbol": sym,
+                        "revenue_cr": xbrl.get("revenue_cr"),
+                        "pat_cr": xbrl.get("pat_cr"),
+                        "revenue_yoy_pct": xbrl.get("revenue_yoy_pct"),
+                        "pat_yoy_pct": xbrl.get("pat_yoy_pct"),
+                        "pe_ratio": val.get("pe_ratio"),
+                        "distance_from_52w_high_pct": val.get("distance_from_52w_high_pct"),
+                        "momentum_rank": tech.get("momentum_rank"),
+                        "next_earnings_date": val.get("next_earnings_date"),
+                        "earnings_within_15_trading_days": bool(
+                            val.get("earnings_within_15_trading_days")
+                        ),
+                        "overall_grade": sc.get("overall_grade") or "NO_DATA",
+                    }
+                )
+        except Exception:
+            stock_scorecards = []
+
     return {
         "generated_at": now_utc.isoformat(),
         "kpis": {
@@ -404,6 +435,7 @@ def fetch_dashboard_snapshot() -> dict[str, Any]:
         "wfa": wfa_data,
         "attribution": attr_data,
         "drift": drift_data,
+        "scorecards": stock_scorecards,
         "graduation": {"met": grad_met, "total": grad_total},
     }
 
@@ -502,6 +534,8 @@ DASHBOARD_HTML = """<!doctype html>
     <div id="sector-exp"></div>
     <h3>Pending &amp; Recent Proposals (HITL Queue — read-only)</h3>
     <div id="prop-list"></div>
+    <h3>Stock Insights Scorecard (Latest Context Packet)</h3>
+    <div id="stock-scorecards"></div>
     <h3>Closed Trade History (Net of NSE Charges)</h3>
     <div id="closed-pos"></div>
     <h3>Recent Risk Events &amp; Rejections</h3>
@@ -664,6 +698,25 @@ DASHBOARD_HTML = """<!doctype html>
           p.id, esc(p.symbol), esc(p.sector), esc(p.side),
           esc(p.proposed_entry), esc(p.stop_loss), esc(p.target_price),
           p.qty, esc(p.risk_inr), esc(p.vix_regime), esc(p.status), esc(p.expires_at)
+        ])
+      );
+      document.getElementById('stock-scorecards').innerHTML = tableHtml(
+        [
+          'Symbol', 'Revenue (Cr)', 'PAT (Cr)', 'Rev YoY %', 'P/E',
+          '52W High %', 'Mom Rank', 'Earnings Warning', 'Health'
+        ],
+        (snapshot.scorecards || []).map(s => [
+          esc(s.symbol),
+          s.revenue_cr ?? 'NO_XBRL',
+          s.pat_cr ?? 'NO_XBRL',
+          s.revenue_yoy_pct ?? 'N/A',
+          s.pe_ratio ?? 'N/A',
+          s.distance_from_52w_high_pct ?? 'N/A',
+          s.momentum_rank ?? 'N/A',
+          s.earnings_within_15_trading_days
+            ? 'WARN (' + esc(s.next_earnings_date ?? '') + ')'
+            : (s.next_earnings_date ? esc(s.next_earnings_date) : 'OK/NA'),
+          esc(s.overall_grade ?? 'NO_DATA')
         ])
       );
       document.getElementById('closed-pos').innerHTML = tableHtml(

@@ -7,9 +7,11 @@ import json
 import os
 import sys
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Optional
+
+import psycopg
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -17,7 +19,9 @@ if str(REPO_ROOT) not in sys.path:
 
 from extensions.approval_cli import enqueue_proposal  # noqa: E402
 from extensions.regime_guard import VixRegime  # noqa: E402
-from extensions.risk_cage import DEFAULT_DB_DSN  # noqa: E402
+from extensions.risk_cage import DEFAULT_DB_DSN, estimate_nse_charges  # noqa: E402
+
+TWO_DP = Decimal("0.01")
 
 REPORTS_DIR = REPO_ROOT / "reports"
 REQUIRED_PROPOSAL_KEYS = (
@@ -120,16 +124,57 @@ def submit_analysis_payload(
                 "message": msg,
             }
         )
+        qty = 0
+        if ok and prop_id is not None:
+            try:
+                with psycopg.connect(dsn, connect_timeout=3) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT qty FROM paper_proposals WHERE id = %s",
+                            (prop_id,),
+                        )
+                        row = cur.fetchone()
+                        if row:
+                            qty = int(row[0])
+            except Exception:
+                qty = 0
+        entry_p: Decimal = p["proposed_entry"]
+        stop_p: Decimal = p["stop_loss"]
+        tgt_p: Decimal = p["target_price"]
+        q_dec = Decimal(qty)
+        capital_used = (entry_p * q_dec).quantize(TWO_DP, rounding=ROUND_HALF_UP)
+        worst_loss = (abs(entry_p - stop_p) * q_dec).quantize(TWO_DP, rounding=ROUND_HALF_UP)
+        expected_gain = (abs(tgt_p - entry_p) * q_dec).quantize(TWO_DP, rounding=ROUND_HALF_UP)
+        est_fees = Decimal("0.00")
+        if qty > 0:
+            buy_c = estimate_nse_charges(capital_used, "BUY", segment="DELIVERY").total_charges
+            sell_c = estimate_nse_charges(
+                (tgt_p * q_dec).quantize(TWO_DP, rounding=ROUND_HALF_UP),
+                "SELL",
+                segment="DELIVERY",
+            ).total_charges
+            est_fees = (buy_c + sell_c).quantize(TWO_DP, rounding=ROUND_HALF_UP)
+
         md_lines.extend(
             [
                 f"## {p['symbol']} ({p['side']}) — `{status}`",
-                f"- **Entry / Stop / Target:** `{p['proposed_entry']}` / "
-                f"`{p['stop_loss']}` / `{p['target_price']}`",
                 f"- **Conviction:** `{p['conviction']}`",
-                f"- **Bull Case:** {p['bull_case']}",
-                f"- **Bear Case:** {p['bear_case']}",
+                f"- **Why This Setup Looks Good (Bull Case):** {p['bull_case']}",
+                f"- **What Could Go Wrong (Bear Case & Event Risk):** {p['bear_case']}",
                 f"- **Citations:** {', '.join(str(c) for c in p['citations']) or 'None'}",
                 f"- **RiskCage Decision:** {msg}",
+                "",
+                "### Exact Rupee Risk Card",
+                "| Metric | Value |",
+                "|---|---:|",
+                f"| Entry Price | ₹{entry_p:.2f} |",
+                f"| Stop-Loss Price | ₹{stop_p:.2f} |",
+                f"| Target Price | ₹{tgt_p:.2f} |",
+                f"| Share Qty | {qty} |",
+                f"| Total Capital Used (₹) | ₹{capital_used:.2f} |",
+                f"| **Worst-Case Loss if Wrong (₹)** | ₹{worst_loss:.2f} |",
+                f"| **Expected Gain if Right (₹)** | ₹{expected_gain:.2f} |",
+                f"| Estimated 2026 Indian Taxes + Charges (₹) | ₹{est_fees:.2f} |",
                 "",
             ]
         )
