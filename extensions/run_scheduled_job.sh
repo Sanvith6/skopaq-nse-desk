@@ -9,18 +9,25 @@ DB_DSN="${DB_DSN:-postgresql://trader:trader_dev_password@localhost:5433/market_
 SYMBOLS="${SKOPAQ_SYMBOLS:-RELIANCE,TCS,INFY,HDFCBANK,ICICIBANK}"
 
 JOB="${1:-}"
+shift || true
 case "${JOB}" in
   premarket)
-    CMD=("${PYTHON_BIN}" -u "${REPO_ROOT}/extensions/scheduler.py" --job premarket --symbols "${SYMBOLS}")
+    CMD=("${PYTHON_BIN}" -u "${REPO_ROOT}/extensions/scheduler.py" --job premarket --symbols "${SYMBOLS}" "$@")
     ;;
   expire)
-    CMD=("${PYTHON_BIN}" -u "${REPO_ROOT}/extensions/approval_cli.py" expire)
+    CMD=("${PYTHON_BIN}" -u "${REPO_ROOT}/extensions/approval_cli.py" expire "$@")
     ;;
   postmarket)
-    CMD=("${PYTHON_BIN}" -u "${REPO_ROOT}/extensions/scheduler.py" --job postmarket)
+    CMD=("${PYTHON_BIN}" -u "${REPO_ROOT}/extensions/scheduler.py" --job postmarket "$@")
+    ;;
+  watchdog)
+    CMD=("${PYTHON_BIN}" -u "${REPO_ROOT}/extensions/watchdog.py" "$@")
+    ;;
+  weekly_attribution)
+    CMD=("${PYTHON_BIN}" -u "${REPO_ROOT}/extensions/weekly_attribution.py" --notify "$@")
     ;;
   *)
-    echo "Usage: $0 {premarket|expire|postmarket}" >&2
+    echo "Usage: $0 {premarket|expire|postmarket|watchdog|weekly_attribution} [args...]" >&2
     exit 2
     ;;
 esac
@@ -46,8 +53,27 @@ if ! flock -n 9; then
   exit 0
 fi
 
+record_hb() {
+  local status="$1"
+  local detail="${2:-}"
+  if [[ "${JOB}" == "watchdog" || "${JOB}" == "expire" ]]; then
+    "${PYTHON_BIN}" "${REPO_ROOT}/extensions/heartbeats.py" \
+      --job "${JOB}" --status "${status}" --details "{\"note\":\"${detail}\"}" >/dev/null 2>&1 || true
+  fi
+}
+
+status=0
 {
   echo "[START] job=${JOB}"
-  "${CMD[@]}"
-  echo "[END] job=${JOB} status=OK"
+  if "${CMD[@]}"; then
+    echo "[END] job=${JOB} status=OK"
+    record_hb "OK" "completed via run_scheduled_job.sh"
+  else
+    rc=$?
+    echo "[END] job=${JOB} status=FAILED rc=${rc}"
+    record_hb "FAILED" "exit_code=${rc}"
+    status=$rc
+  fi
 } 2>&1 | timestamp_stream >> "${LOG_FILE}"
+
+exit "${status}"

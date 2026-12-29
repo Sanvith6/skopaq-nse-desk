@@ -12,7 +12,10 @@ import pytest
 
 from extensions.regime_guard import classify_vix_regime
 from extensions.risk_cage import DEFAULT_DB_DSN
-from extensions.run_daily_brief import write_antigravity_context_packet
+from extensions.run_daily_brief import (
+    _compute_symbol_technicals,
+    write_antigravity_context_packet,
+)
 from extensions.submit_analysis import submit_analysis_payload
 
 TEST_PREFIX = "TSTAG"
@@ -100,3 +103,15 @@ def test_submit_analysis_queues_valid_and_rejects_bad_rr(
     assert by_sym[f"{TEST_PREFIX}OK"]["status"] == "PENDING_APPROVAL"
     assert by_sym[f"{TEST_PREFIX}OK"]["proposal_id"] is not None
     assert by_sym[f"{TEST_PREFIX}BAD"]["status"] == "REJECTED_BY_RISKCAGE"
+
+
+def test_symbol_technicals_include_adv_and_as_of_date() -> None:
+    tech = _compute_symbol_technicals("RELIANCE", refresh_csv=False)
+    if not tech.get("available"):
+        pytest.skip("No local cached RELIANCE CSV present")
+    assert Decimal(tech["adv_20d_inr"]) > 0
+    assert Decimal(tech["adv_20d_crore"]) > 0
+    assert tech["data_as_of_date"]
+    assert len(tech["data_as_of_date"]) == 10
+    assert tech["data_stale"] is False
+

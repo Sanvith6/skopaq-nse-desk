@@ -945,8 +945,11 @@ def run_walk_forward(
         info_ratio = compute_information_ratio(stitched_curve, bench_by_date)
 
     bs_pval = compute_bootstrap_pvalue([t.net_pnl for t in stitched_trades])
+    data_end_date = stitched_curve[-1]["date"] if stitched_curve else None
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
+        "strategy": strategy.name if hasattr(strategy, "name") else type(strategy).__name__,
+        "data_end_date": data_end_date,
         "symbols": symbols,
         "window_count": len(window_results),
         "slippage_bps": str(slippage_bps),
@@ -975,21 +978,46 @@ def run_walk_forward(
 def _load_or_fetch_csv(ticker: str, cache_name: str, years: int) -> pd.DataFrame:
     HISTORICAL_DIR.mkdir(parents=True, exist_ok=True)
     csv_path = HISTORICAL_DIR / f"{cache_name}_{years}y.csv"
-    if csv_path.exists():
-        return pd.read_csv(csv_path, index_col=0, parse_dates=True)
-    import yfinance as yf
+    from extensions.nse_calendar import is_nse_trading_day
 
-    end = datetime.now(timezone.utc).date()
-    start = end - timedelta(days=int(years * 365 + 30))
-    df = yf.Ticker(ticker).history(
-        start=start.isoformat(),
-        end=end.isoformat(),
-        interval="1d",
-        auto_adjust=False,
-    )
-    if df is not None and not df.empty:
-        df.to_csv(csv_path)
-    return df
+    today = datetime.now(timezone.utc).date()
+    expected_dt = today - timedelta(days=1)
+    for _ in range(10):
+        if is_nse_trading_day(expected_dt):
+            break
+        expected_dt -= timedelta(days=1)
+
+    existing_df: Optional[pd.DataFrame] = None
+    if csv_path.exists():
+        existing_df = pd.read_csv(csv_path, index_col=0, parse_dates=True)
+        if existing_df is not None and not existing_df.empty:
+            idx_last = existing_df.index[-1]
+            last_dt = (
+                idx_last.date()
+                if hasattr(idx_last, "date")
+                else pd.to_datetime(idx_last).date()
+            )
+            if last_dt >= expected_dt:
+                return existing_df
+
+    try:
+        import yfinance as yf
+
+        start = today - timedelta(days=int(years * 365 + 30))
+        end_excl = today + timedelta(days=1)
+        df = yf.Ticker(ticker).history(
+            start=start.isoformat(),
+            end=end_excl.isoformat(),
+            interval="1d",
+            auto_adjust=False,
+        )
+        if df is not None and not df.empty:
+            df.to_csv(csv_path)
+            return df
+    except Exception:
+        pass
+
+    return existing_df if existing_df is not None else pd.DataFrame()
 
 
 def load_market_data(
@@ -1149,6 +1177,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         slippage_bps=Decimal(args.slippage_bps),
         bench_by_date=bench_by_date,
     )
+    result["strategy"] = args.strategy
+    result["universe"] = args.universe or ("custom" if args.symbols else "watchlist")
+    result["years"] = args.years
+    all_dates = [max(sym_b.keys()) for sym_b in bars.values() if sym_b]
+    if all_dates:
+        result["data_end_date"] = max(all_dates).isoformat()
     json_path, md_path = write_reports(result)
     s = result["stitched_oos"]
     drag_pct = _q2((Decimal(s["total_fee_drag_inr"]) / STARTING_CAPITAL) * Decimal("100"))

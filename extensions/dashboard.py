@@ -756,7 +756,11 @@ DASHBOARD_HTML = """<!doctype html>
       const s = wfa.stitched_oos;
       const cls = s.wfe_status === 'PASS' ? 'badge-ok' : 'badge-halt';
       document.getElementById('wfa-summary').innerHTML = (
-        `<strong>WFE: <span class="${cls}">${esc(s.wfe)} (${esc(s.wfe_status)})</span></strong>` +
+        `<strong>Strategy: ${esc(wfa.strategy ?? 'unknown')}</strong>` +
+        ` · Universe: ${esc(wfa.universe ?? 'N/A')}` +
+        ` · Data End: ${esc(wfa.data_end_date ?? 'N/A')}` +
+        ` · <strong>WFE: <span class="${cls}">` +
+        `${esc(s.wfe)} (${esc(s.wfe_status)})</span></strong>` +
         ` · Net Return: ${esc(s.total_net_return_pct)}%` +
         ` · NIFTY 50: ${esc(s.benchmark_return_pct ?? 'N/A')}%` +
         ` · Alpha: ${esc(s.excess_return_pct ?? 'N/A')}%` +

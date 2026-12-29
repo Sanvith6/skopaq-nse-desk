@@ -14,10 +14,11 @@ import asyncio
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
@@ -45,8 +46,12 @@ from extensions.data_mcp_server import (  # noqa: E402
     get_verified_financials,
 )
 from extensions.notifier import _deliver  # noqa: E402
+from extensions.nse_calendar import is_nse_trading_day  # noqa: E402
 from extensions.paper_ledger import PaperLedger  # noqa: E402
 from extensions.regime_guard import get_current_regime  # noqa: E402
+
+IST = ZoneInfo("Asia/Kolkata")
+CRORE = Decimal("10000000")
 
 REPORTS_DIR = REPO_ROOT / "reports"
 LLM_KEY_VARS = (
@@ -81,21 +86,114 @@ def has_llm_api_key() -> bool:
     return any(os.environ.get(var, "").strip() for var in LLM_KEY_VARS)
 
 
-def _compute_symbol_technicals(symbol: str) -> dict[str, Any]:
-    """Compute EMA(20), ATR(14), 20d high/low from cached CSVs strictly in Decimal."""
-    hist_dir = REPO_ROOT / "data" / "historical"
-    candidates = sorted(hist_dir.glob(f"{symbol.upper()}_*.csv")) if hist_dir.exists() else []
-    if not candidates:
-        return {"available": False, "note": "No cached historical CSV found."}
+def _most_recent_completed_nse_day(ref_dt: Optional[datetime] = None) -> date:
+    """Return the most recent completed NSE trading day relative to IST."""
+    now_ist = (ref_dt or datetime.now(IST)).astimezone(IST)
+    # Before 16:00 IST today's session hasn't closed yet; step back to yesterday.
+    cand = now_ist.date() if (now_ist.hour, now_ist.minute) >= (16, 0) else (
+        now_ist.date() - timedelta(days=1)
+    )
+    for _ in range(10):
+        if is_nse_trading_day(cand):
+            return cand
+        cand -= timedelta(days=1)
+    return cand
+
+
+def _ensure_fresh_csv(
+    ticker: str,
+    cache_name: str,
+    *,
+    years: int = 3,
+    hist_dir: Optional[Path] = None,
+) -> tuple[Optional[Path], bool]:
+    """Return (csv_path, data_stale). Refreshes via yfinance if behind latest NSE close."""
+    target_dir = hist_dir or (REPO_ROOT / "data" / "historical")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    candidates = sorted(target_dir.glob(f"{cache_name}_*.csv"))
+    csv_path = candidates[-1] if candidates else (target_dir / f"{cache_name}_{years}y.csv")
+    expected_dt = _most_recent_completed_nse_day()
+
     import pandas as pd
 
-    df = pd.read_csv(candidates[-1], index_col=0, parse_dates=True)
+    last_dt: Optional[date] = None
+    if csv_path.exists():
+        try:
+            df_existing = pd.read_csv(csv_path, index_col=0, parse_dates=True)
+            if df_existing is not None and not df_existing.empty:
+                idx_last = df_existing.index[-1]
+                last_dt = (
+                    idx_last.date()
+                    if hasattr(idx_last, "date")
+                    else pd.to_datetime(idx_last).date()
+                )
+        except Exception:
+            last_dt = None
+
+    if last_dt is not None and last_dt >= expected_dt:
+        return csv_path, False
+
+    # Attempt fallback refresh via yfinance (exclusive end date = today + 1 day)
+    try:
+        import yfinance as yf
+
+        today_ist = datetime.now(IST).date()
+        start = today_ist - timedelta(days=int(years * 365 + 30))
+        end_excl = today_ist + timedelta(days=1)
+        df_new = yf.Ticker(ticker).history(
+            start=start.isoformat(),
+            end=end_excl.isoformat(),
+            interval="1d",
+            auto_adjust=False,
+        )
+        if df_new is not None and not df_new.empty:
+            df_new.to_csv(csv_path)
+            idx_new = df_new.index[-1]
+            new_dt = idx_new.date() if hasattr(idx_new, "date") else pd.to_datetime(idx_new).date()
+            return csv_path, (new_dt < expected_dt)
+    except Exception:
+        pass
+
+    if csv_path.exists():
+        return csv_path, True
+    return None, True
+
+
+def _compute_symbol_technicals(symbol: str, *, refresh_csv: bool = True) -> dict[str, Any]:
+    """Compute EMA(20), ATR(14), 20d high/low, ADV(20d) & momentum strictly in Decimal."""
+    sym_u = symbol.upper()
+    if refresh_csv:
+        csv_path, data_stale = _ensure_fresh_csv(f"{sym_u}.NS", sym_u, years=3)
+    else:
+        hist_dir = REPO_ROOT / "data" / "historical"
+        candidates = sorted(hist_dir.glob(f"{sym_u}_*.csv")) if hist_dir.exists() else []
+        csv_path = candidates[-1] if candidates else None
+        data_stale = False
+    if csv_path is None or not csv_path.exists():
+        return {"available": False, "note": "No cached historical CSV found.", "data_stale": True}
+    import pandas as pd
+
+    df = pd.read_csv(csv_path, index_col=0, parse_dates=True)
     if df is None or len(df) < 21:
-        return {"available": False, "note": "Insufficient cached history."}
+        return {"available": False, "note": "Insufficient cached history.", "data_stale": True}
     q2 = Decimal("0.01")
+    last_idx = df.index[-1]
+    data_as_of_date = (
+        last_idx.date() if hasattr(last_idx, "date") else pd.to_datetime(last_idx).date()
+    )
     closes = [Decimal(str(x)) for x in df["Close"].tail(30)]
     highs = [Decimal(str(x)) for x in df["High"].tail(20)]
     lows = [Decimal(str(x)) for x in df["Low"].tail(20)]
+    tail20 = df.tail(20)
+    turnover_vals = [
+        Decimal(str(row["Close"]))
+        * Decimal(str(int(row["Volume"]) if pd.notna(row["Volume"]) else 0))
+        for _, row in tail20.iterrows()
+    ]
+    adv_20d_inr = (sum(turnover_vals, Decimal("0")) / Decimal(len(turnover_vals))).quantize(
+        q2, rounding=ROUND_HALF_UP
+    )
+    adv_20d_crore = (adv_20d_inr / CRORE).quantize(q2, rounding=ROUND_HALF_UP)
     alpha = Decimal("2") / Decimal("21")
     ema = closes[0]
     for c in closes[1:]:
@@ -126,25 +224,38 @@ def _compute_symbol_technicals(symbol: str) -> dict[str, Any]:
         "atr_14": str(atr.quantize(q2, rounding=ROUND_HALF_UP)),
         "high_20d": str(max(highs).quantize(q2, rounding=ROUND_HALF_UP)),
         "low_20d": str(min(lows).quantize(q2, rounding=ROUND_HALF_UP)),
+        "adv_20d_inr": str(adv_20d_inr),
+        "adv_20d_crore": str(adv_20d_crore),
+        "data_as_of_date": data_as_of_date.isoformat(),
+        "data_stale": bool(data_stale),
         "momentum_score_63d": str(mom_score) if mom_score is not None else None,
-        "source_csv": candidates[-1].name,
+        "source_csv": csv_path.name,
     }
 
 
-def _compute_nsei_regime_status() -> dict[str, Any]:
-    hist_dir = REPO_ROOT / "data" / "historical"
-    candidates = sorted(hist_dir.glob("NSEI_*.csv")) if hist_dir.exists() else []
-    if not candidates:
-        return {"available": False, "bullish_sma200": None}
+def _compute_nsei_regime_status(*, refresh_csv: bool = True) -> dict[str, Any]:
+    if refresh_csv:
+        csv_path, data_stale = _ensure_fresh_csv("^NSEI", "NSEI", years=3)
+    else:
+        hist_dir = REPO_ROOT / "data" / "historical"
+        candidates = sorted(hist_dir.glob("NSEI_*.csv")) if hist_dir.exists() else []
+        csv_path = candidates[-1] if candidates else None
+        data_stale = False
+    if csv_path is None or not csv_path.exists():
+        return {"available": False, "bullish_sma200": None, "data_stale": True}
     import pandas as pd
 
-    df = pd.read_csv(candidates[-1], index_col=0, parse_dates=True)
+    df = pd.read_csv(csv_path, index_col=0, parse_dates=True)
     col = "Adj Close" if "Adj Close" in df.columns else "Close"
     closes = [Decimal(str(x)) for x in df[col].dropna().tail(220)]
+    last_idx = df.index[-1]
+    as_of = last_idx.date() if hasattr(last_idx, "date") else pd.to_datetime(last_idx).date()
     return {
         "available": True,
         "last_close": str(closes[-1].quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
         "bullish_sma200": is_nsei_regime_bullish(closes, sma_period=200),
+        "data_as_of_date": as_of.isoformat(),
+        "data_stale": bool(data_stale),
     }
 
 
@@ -516,8 +627,6 @@ def main(argv: Optional[list[str]] = None) -> int:
             stop = analysis.get("stop_loss")
             target = analysis.get("target_price")
             if entry is not None and stop is not None and target is not None:
-                from decimal import Decimal
-
                 thesis_payload = {
                     "trade_date": trade_date,
                     "signal": analysis["signal"],
