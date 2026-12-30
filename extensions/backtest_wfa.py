@@ -34,24 +34,18 @@ from extensions.risk_cage import (  # noqa: E402
     RiskCage,
     estimate_nse_charges,
 )
+from extensions.universe import (  # noqa: E402
+    NIFTY15_SYMBOLS,
+    UNIVERSES,
+    WATCHLIST5_SYMBOLS,
+)
 
 HISTORICAL_DIR = REPO_ROOT / "data" / "historical"
 REPORTS_DIR = REPO_ROOT / "reports"
 WFA_JSON_PATH = REPORTS_DIR / "wfa_latest.json"
 
-DEFAULT_SYMBOLS = ["RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK"]
-NIFTY15_SYMBOLS = [
-    "RELIANCE", "ONGC", "NTPC",         # ENERGY
-    "TCS", "INFY", "HCLTECH",           # IT
-    "HDFCBANK", "ICICIBANK", "SBIN",    # BANKING
-    "MARUTI", "M&M",                    # AUTO
-    "SUNPHARMA", "CIPLA",               # PHARMA
-    "ITC", "LT",                        # FMCG / INFRA
-]
-UNIVERSES: dict[str, list[str]] = {
-    "watchlist": DEFAULT_SYMBOLS,
-    "nifty15": NIFTY15_SYMBOLS,
-}
+DEFAULT_SYMBOLS = WATCHLIST5_SYMBOLS
+_ = NIFTY15_SYMBOLS  # preserved re-export compatibility
 STARTING_CAPITAL = Decimal("500000.00")
 DEFAULT_MAX_HOLD_DAYS = 18
 CS_MAX_HOLD_DAYS = 50
@@ -381,6 +375,40 @@ def compute_bootstrap_pvalue(
     return (Decimal(non_positive) / Decimal(resamples)).quantize(FOUR_DP, rounding=ROUND_HALF_UP)
 
 
+def compute_monte_carlo_dd_p95(
+    trade_pnls: list[Decimal],
+    *,
+    starting_capital: Decimal = STARTING_CAPITAL,
+    permutations: int = BOOTSTRAP_RESAMPLES,
+    seed: int = 42,
+) -> Optional[Decimal]:
+    """95th-percentile max drawdown % across deterministic trade-order permutations."""
+    n = len(trade_pnls)
+    if n < 2 or starting_capital <= Decimal("0"):
+        return None
+    rng = random.Random(seed)
+    max_dds: list[Decimal] = []
+    base = list(trade_pnls)
+    for _ in range(permutations):
+        perm = list(base)
+        rng.shuffle(perm)
+        eq = starting_capital
+        peak = starting_capital
+        max_dd = Decimal("0")
+        for pnl in perm:
+            eq += pnl
+            if eq > peak:
+                peak = eq
+            if peak > Decimal("0"):
+                dd = ((peak - eq) / peak) * Decimal("100")
+                if dd > max_dd:
+                    max_dd = dd
+        max_dds.append(max_dd)
+    max_dds.sort()
+    idx = min(len(max_dds) - 1, int(Decimal("0.95") * Decimal(len(max_dds) - 1)))
+    return _q2(max_dds[idx])
+
+
 def compute_information_ratio(
     strategy_curve: list[dict[str, str]],
     bench_by_date: dict[date, Decimal],
@@ -549,6 +577,23 @@ def simulate_window(
                     (sym, int(p["qty"]), p["entry_price"], p["sector"])
                     for sym, p in open_pos.items()
                 ]
+                from extensions.portfolio_risk import compute_returns_from_closes
+
+                past_rets: dict[str, dict[date, Decimal]] = {}
+                for r_sym in ({sig.symbol} | set(open_pos.keys())):
+                    hb = history_by_sym.get(r_sym) or []
+                    if len(hb) >= 2:
+                        past_rets[r_sym] = compute_returns_from_closes(
+                            [(b.trade_date, b.close) for b in hb[-65:]]
+                        )
+                bench_rets_past: dict[date, Decimal] = {}
+                if bench_by_date:
+                    b_pairs = sorted(
+                        (bd, bc) for bd, bc in bench_by_date.items() if bd < dt
+                    )[-65:]
+                    if len(b_pairs) >= 2:
+                        bench_rets_past = compute_returns_from_closes(b_pairs)
+
                 decision, latch_ks, latch_reason, updated_peak = cage.evaluate_against_state(
                     symbol=sig.symbol,
                     side=sig.side,
@@ -559,6 +604,8 @@ def simulate_window(
                     open_positions=open_list,
                     regime=regime,
                     slippage_bps=slippage_bps,
+                    returns_by_symbol=past_rets,
+                    bench_returns=bench_rets_past,
                 )
                 if latch_ks:
                     kill_switch_active = True
@@ -944,7 +991,14 @@ def run_walk_forward(
                 )
         info_ratio = compute_information_ratio(stitched_curve, bench_by_date)
 
-    bs_pval = compute_bootstrap_pvalue([t.net_pnl for t in stitched_trades])
+    trade_pnls = [t.net_pnl for t in stitched_trades]
+    bs_pval = compute_bootstrap_pvalue(trade_pnls)
+    mc_dd_95 = compute_monte_carlo_dd_p95(trade_pnls, starting_capital=starting_capital)
+    dsr_note = (
+        "Multiple-testing caution: frozen 6-combo parameter grid evaluated per IS window. "
+        f"Observed bootstrap_pvalue={bs_pval if bs_pval is not None else 'N/A'} "
+        "(unadjusted; treat edge as unproven unless p < 0.05 holds out-of-sample across cycles)."
+    )
     data_end_date = stitched_curve[-1]["date"] if stitched_curve else None
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -967,6 +1021,8 @@ def run_walk_forward(
             ),
             "information_ratio": str(info_ratio) if info_ratio is not None else "N/A",
             "bootstrap_pvalue": str(bs_pval) if bs_pval is not None else "N/A",
+            "mc_dd_95_pct": str(mc_dd_95) if mc_dd_95 is not None else "N/A",
+            "deflated_sharpe_note": dsr_note,
             "candidate_signals": oos_candidates,
             "rejections_by_reason": dict(oos_rejections),
         },
@@ -1196,6 +1252,7 @@ def write_reports(result: dict[str, Any]) -> tuple[Path, Path]:
         f"| Bootstrap p-value | {s['bootstrap_pvalue']} |",
         f"| WFE | {s['wfe']} ({s['wfe_status']}) |",
         f"| OOS Max Drawdown % | {s['max_drawdown_pct']}% |",
+        f"| Monte Carlo 95% DD % | {s.get('mc_dd_95_pct', 'N/A')}% |",
         f"| Win Rate % | {s['win_rate_pct']}% |",
         f"| Profit Factor | {s['profit_factor']} |",
         f"| Total Trades | {s['total_trades']} |",
@@ -1278,6 +1335,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"| Walk-Forward Efficiency (WFE)  | {s['wfe'].rjust(18)} |")
     print(f"| WFE Status                     | {s['wfe_status'].rjust(18)} |")
     print(f"| OOS Max Drawdown %             | {s['max_drawdown_pct'].rjust(17)}% |")
+    print(f"| Monte Carlo 95% DD %           | {s.get('mc_dd_95_pct', 'N/A').rjust(17)}% |")
     print(f"| Win Rate %                     | {s['win_rate_pct'].rjust(17)}% |")
     print(f"| Profit Factor                  | {s['profit_factor'].rjust(18)} |")
     print(f"| Total Trades                   | {str(s['total_trades']).rjust(18)} |")

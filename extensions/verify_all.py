@@ -169,6 +169,25 @@ def check_mcp_contract_health() -> CheckResult:
 
     async def _run() -> None:
         async with Client(mcp) as client:
+            tools = {t.name for t in await client.list_tools()}
+            expected_tools = {
+                "get_verified_financials",
+                "get_fresh_catalysts",
+                "get_past_lessons",
+                "get_beginner_stock_scorecard",
+                "get_smart_money_signals",
+                "get_concall_highlights",
+            }
+            missing = expected_tools - tools
+            assert not missing, f"Missing MCP tool(s): {sorted(missing)}"
+
+            # Verify Champion extension modules import cleanly
+            __import__("extensions.universe")
+            __import__("extensions.portfolio_risk")
+            __import__("extensions.shp_ingest")
+            __import__("extensions.flow_tracker")
+            __import__("extensions.concall_ingest")
+
             fin_res = await client.call_tool(
                 "get_verified_financials",
                 {"symbol": "RELIANCE", "quarters": 4},
@@ -231,7 +250,7 @@ def check_mcp_contract_health() -> CheckResult:
     return CheckResult(
         "Full MCP Contract",
         True,
-        "get_verified_financials, get_fresh_catalysts & get_past_lessons verified",
+        "All 6 MCP tools verified (financials, catalysts, lessons, scorecard, SHP, concall)",
     )
 
 

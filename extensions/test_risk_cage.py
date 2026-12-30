@@ -310,3 +310,59 @@ def test_kill_switch_latching_persistence_and_reset(isolated_risk_db: str) -> No
         current_equity=Decimal("500000.00"),
     )
     assert dec3.approved is True
+
+
+def test_correlation_cap_and_portfolio_beta_cap() -> None:
+    from datetime import date, timedelta
+
+    from extensions.portfolio_risk import evaluate_portfolio_corr_and_beta
+
+    dts = [date(2026, 9, 1) + timedelta(days=i) for i in range(45)]
+    bench = {d: Decimal("0.01") if i % 2 == 0 else Decimal("-0.008") for i, d in enumerate(dts)}
+    # Perfectly correlated series (> 0.75) -> MUST reject CORRELATION_CAP
+    open_high = {d: v for d, v in bench.items()}
+    cand_same = {d: v for d, v in bench.items()}
+    code, reason, metrics = evaluate_portfolio_corr_and_beta(
+        candidate_symbol="NBFC_NEW",
+        candidate_notional=Decimal("100000.00"),
+        open_positions=[("BANK_OPEN", 100, Decimal("1000.00"), "BANKING")],
+        equity=Decimal("500000.00"),
+        vix_regime="CALM",
+        returns_by_symbol={"BANK_OPEN": open_high, "NBFC_NEW": cand_same},
+        bench_returns=bench,
+    )
+    assert code == "CORRELATION_CAP"
+    assert "CORRELATION_CAP" in reason
+    assert Decimal(metrics["correlation"]) > Decimal("0.75")
+
+    # Orthogonal series (low corr, low beta) -> MUST pass
+    uncorr = {
+        d: (Decimal("0.005") if (i // 2) % 2 == 0 else Decimal("-0.005"))
+        for i, d in enumerate(dts)
+    }
+    code_ok, _r_ok, _m_ok = evaluate_portfolio_corr_and_beta(
+        candidate_symbol="PHARMA_NEW",
+        candidate_notional=Decimal("100000.00"),
+        open_positions=[("BANK_OPEN", 100, Decimal("1000.00"), "BANKING")],
+        equity=Decimal("500000.00"),
+        vix_regime="CALM",
+        returns_by_symbol={"BANK_OPEN": open_high, "PHARMA_NEW": uncorr},
+        bench_returns=bench,
+    )
+    assert code_ok is None
+
+    # High-beta portfolio (> 1.00 in ELEVATED regime) -> MUST reject PORTFOLIO_BETA_CAP
+    high_beta = {d: v * Decimal("3.5") for d, v in uncorr.items()}
+    high_beta_bench = {d: v for d, v in uncorr.items()}
+    code_b, reason_b, _m_b = evaluate_portfolio_corr_and_beta(
+        candidate_symbol="HI_BETA",
+        candidate_notional=Decimal("200000.00"),
+        open_positions=[],
+        equity=Decimal("500000.00"),
+        vix_regime="ELEVATED",
+        returns_by_symbol={"HI_BETA": high_beta},
+        bench_returns=high_beta_bench,
+    )
+    assert code_b == "PORTFOLIO_BETA_CAP"
+    assert "PORTFOLIO_BETA_CAP" in reason_b
+

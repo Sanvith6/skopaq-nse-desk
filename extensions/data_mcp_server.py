@@ -323,5 +323,28 @@ def get_beginner_stock_scorecard(symbol: str) -> dict[str, Any]:
     return build_stock_scorecard(sym, db_dsn=_get_db_dsn())
 
 
+@mcp.tool()
+def get_smart_money_signals(symbol: str) -> dict[str, Any]:
+    """Return read-only Reg 31 SHP ownership signals + FII/DII cash-flow macro regime."""
+    from extensions.flow_tracker import get_flow_regime_summary
+    from extensions.shp_ingest import get_shp_signal
+
+    dsn = _get_db_dsn()
+    sym = symbol.strip().upper()
+    return {
+        "symbol": sym,
+        "shareholding": get_shp_signal(sym, db_dsn=dsn),
+        "macro_flows": get_flow_regime_summary(db_dsn=dsn),
+    }
+
+
+@mcp.tool()
+def get_concall_highlights(symbol: str, max_docs: int = 2) -> dict[str, Any]:
+    """Return page-cited concall/presentation excerpts wrapped in <untrusted_filing_text>."""
+    from extensions.concall_ingest import get_concall_documents_for_mcp
+
+    return get_concall_documents_for_mcp(symbol, max_docs=max_docs, db_dsn=_get_db_dsn())
+
+
 if __name__ == "__main__":
     mcp.run()

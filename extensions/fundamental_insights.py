@@ -493,10 +493,18 @@ def build_stock_scorecard(
         "trend_momentum": _grade_trend_momentum(technicals, nsei_bullish),
         "event_safety": _grade_event_safety(valuation),
     }
+    from extensions.shp_ingest import get_shp_signal
+
+    shp = get_shp_signal(sym, db_dsn=db_dsn)
+    pillars["smart_money"] = {
+        "grade": shp["grade"],
+        "reason": shp["reason"],
+    }
     return {
         "symbol": sym,
         "overall_grade": _overall_grade(pillars),
         "xbrl": xbrl,
         "valuation": valuation,
+        "smart_money": shp,
         "pillars": pillars,
     }

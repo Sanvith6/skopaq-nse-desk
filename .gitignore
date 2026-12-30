@@ -266,8 +266,10 @@ Thumbs.db
 .env.*.local
 site/
 
-# Local XBRL filings (ingested offline)
+# Local XBRL, SHP & concall filings (ingested offline)
 data/xbrl/*.xml
+data/shp/*.xml
+data/concalls/*.pdf
 data/historical/*.csv
 data/historical/*.parquet
 data/kite_instrument_tokens.json

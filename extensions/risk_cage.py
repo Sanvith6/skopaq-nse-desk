@@ -15,6 +15,10 @@ from zoneinfo import ZoneInfo
 import psycopg
 from psycopg.types.json import Jsonb
 
+from extensions.portfolio_risk import (
+    evaluate_portfolio_corr_and_beta,
+    load_daily_returns_from_csv,
+)
 from extensions.regime_guard import VixRegime, classify_vix_regime, get_current_regime
 
 DEFAULT_DB_DSN = "postgresql://trader:trader_dev_password@localhost:5433/market_intel"
@@ -339,6 +343,8 @@ class RiskCage:
         current_equity: Optional[Decimal] = None,
         slippage_bps: Decimal = DEFAULT_SLIPPAGE_BPS,
         segment: str = "DELIVERY",
+        returns_by_symbol: Optional[dict[str, dict[Any, Decimal]]] = None,
+        bench_returns: Optional[dict[Any, Decimal]] = None,
     ) -> tuple[RiskDecision, bool, Optional[str], Optional[Decimal]]:
         """Evaluate invariants against an explicit state snapshot (no DB I/O).
 
@@ -626,6 +632,35 @@ class RiskCage:
                 updated_peak,
             )
 
+        # 8. Rolling 60-day Pairwise Correlation & Portfolio Beta guards
+        cb_returns = returns_by_symbol
+        cb_bench = bench_returns
+        if cb_returns is None and open_positions:
+            cb_returns = {
+                s: load_daily_returns_from_csv(s)
+                for s in ({sym} | {p[0].upper() for p in open_positions})
+            }
+        if cb_bench is None and open_positions:
+            cb_bench = load_daily_returns_from_csv("^NSEI")
+        cb_metrics: dict[str, Any] = {}
+        if cb_returns is not None or cb_bench is not None:
+            rej_code, rej_reason, cb_metrics = evaluate_portfolio_corr_and_beta(
+                candidate_symbol=sym,
+                candidate_notional=turnover,
+                open_positions=open_positions,
+                equity=equity,
+                vix_regime=active_regime.regime,
+                returns_by_symbol=cb_returns or {},
+                bench_returns=cb_bench or {},
+            )
+            if rej_code is not None:
+                return (
+                    _make_reject(rej_reason, reward_to_risk=rr, extra=cb_metrics),
+                    False,
+                    None,
+                    updated_peak,
+                )
+
         details = {
             "equity": str(equity),
             "sector": sector,
@@ -654,6 +689,7 @@ class RiskCage:
                 "stamp_duty": str(charges.stamp_duty),
                 "gst": str(charges.gst),
             },
+            **cb_metrics,
         }
         return (
             RiskDecision(

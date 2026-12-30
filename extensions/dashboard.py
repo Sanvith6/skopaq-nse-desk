@@ -376,6 +376,29 @@ def fetch_dashboard_snapshot() -> dict[str, Any]:
         grad_met, grad_total = 0, 7
 
     stock_scorecards: list[dict[str, Any]] = []
+    market_weather: dict[str, Any] = {
+        "nsei_close": None,
+        "nsei_bullish_sma200": None,
+        "vix_regime": regime.regime,
+        "vix_value": str(regime.vix_value) if regime.vix_value is not None else "N/A",
+        "pct_above_sma50": None,
+        "pct_above_sma200": None,
+        "flow_regime_5d": "NO_FLOW_DATA",
+        "flow_regime_20d": "NO_FLOW_DATA",
+        "universe_name": "N/A",
+    }
+    concall_counts: dict[str, int] = {}
+    try:
+        with psycopg.connect(_db_dsn(), connect_timeout=2) as _cc_conn:
+            with _cc_conn.cursor() as _cc_cur:
+                _cc_cur.execute("SET default_transaction_read_only = on")
+                _cc_cur.execute(
+                    "SELECT symbol, COUNT(*) FROM concall_documents GROUP BY symbol"
+                )
+                concall_counts = {str(r[0]).upper(): int(r[1]) for r in _cc_cur.fetchall()}
+    except Exception:
+        concall_counts = {}
+
     reports_dir = WFA_JSON_PATH.parent
     packet_files = sorted(
         p
@@ -385,11 +408,28 @@ def fetch_dashboard_snapshot() -> dict[str, Any]:
     if packet_files:
         try:
             pkt = json.loads(packet_files[-1].read_text(encoding="utf-8"))
+            vr = pkt.get("vix_regime") or {}
+            nsei_r = vr.get("nsei_regime") or {}
+            ub = pkt.get("universe_breadth") or {}
+            fl = pkt.get("fii_dii_flows") or {}
+            market_weather.update(
+                {
+                    "nsei_close": nsei_r.get("last_close"),
+                    "nsei_bullish_sma200": nsei_r.get("bullish_sma200"),
+                    "pct_above_sma50": ub.get("pct_above_sma50"),
+                    "pct_above_sma200": ub.get("pct_above_sma200"),
+                    "universe_name": ub.get("universe_name") or "watchlist",
+                    "flow_regime_5d": fl.get("regime_5d") or "NO_FLOW_DATA",
+                    "flow_regime_20d": fl.get("regime_20d") or "NO_FLOW_DATA",
+                }
+            )
             for sym, entry in (pkt.get("symbols") or {}).items():
                 sc = (entry or {}).get("scorecard") or {}
                 tech = (entry or {}).get("technicals") or {}
                 xbrl = sc.get("xbrl") or {}
                 val = sc.get("valuation") or {}
+                sm = sc.get("smart_money") or (sc.get("pillars") or {}).get("smart_money") or {}
+                cc_n = concall_counts.get(sym.upper(), 0)
                 stock_scorecards.append(
                     {
                         "symbol": sym,
@@ -404,11 +444,50 @@ def fetch_dashboard_snapshot() -> dict[str, Any]:
                         "earnings_within_15_trading_days": bool(
                             val.get("earnings_within_15_trading_days")
                         ),
+                        "smart_money_grade": sm.get("grade") or "NO_DATA",
+                        "concall_badge": f"{cc_n} PDF" if cc_n > 0 else "NO_DATA",
                         "overall_grade": sc.get("overall_grade") or "NO_DATA",
                     }
                 )
         except Exception:
             stock_scorecards = []
+
+    portfolio_risk: dict[str, Any] = {
+        "open_count": len(open_positions),
+        "portfolio_beta": "0.00" if not open_positions else "N/A",
+        "max_pairwise_corr": "N/A",
+    }
+    if open_positions:
+        try:
+            from extensions.portfolio_risk import (
+                compute_beta,
+                compute_pairwise_correlation,
+                load_daily_returns_from_csv,
+            )
+
+            b_ret = load_daily_returns_from_csv("^NSEI")
+            r_map = {p["symbol"]: load_daily_returns_from_csv(p["symbol"]) for p in open_positions}
+            w_beta = Decimal("0")
+            b_ok = False
+            for p in open_positions:
+                notional = _d(p["entry_price"]) * Decimal(p["qty"])
+                bt = compute_beta(r_map[p["symbol"]], b_ret)
+                if bt is not None and current_equity > 0:
+                    w_beta += (notional / current_equity) * bt
+                    b_ok = True
+            if b_ok:
+                portfolio_risk["portfolio_beta"] = str(_q2(w_beta))
+            syms_o = [p["symbol"] for p in open_positions]
+            max_c: Decimal | None = None
+            for i in range(len(syms_o)):
+                for j in range(i + 1, len(syms_o)):
+                    c_val = compute_pairwise_correlation(r_map[syms_o[i]], r_map[syms_o[j]])
+                    if c_val is not None and (max_c is None or c_val > max_c):
+                        max_c = c_val
+            if max_c is not None:
+                portfolio_risk["max_pairwise_corr"] = str(max_c)
+        except Exception:
+            pass
 
     return {
         "generated_at": now_utc.isoformat(),
@@ -441,6 +520,8 @@ def fetch_dashboard_snapshot() -> dict[str, Any]:
         "attribution": attr_data,
         "drift": drift_data,
         "scorecards": stock_scorecards,
+        "market_weather": market_weather,
+        "portfolio_risk": portfolio_risk,
         "graduation": {"met": grad_met, "total": grad_total},
     }
 
@@ -533,6 +614,8 @@ DASHBOARD_HTML = """<!doctype html>
   </div>
 
   <section id="tab1" class="panel active">
+    <div id="market-weather" class="kpi" style="margin-bottom:12px;"></div>
+    <div id="risk-summary" class="kpi" style="margin-bottom:12px;"></div>
     <h2>Open Positions</h2>
     <div id="open-pos"></div>
     <h3>Per-Sector Open Exposure (Cap: 2 positions / 35% equity)</h3>
@@ -710,10 +793,30 @@ DASHBOARD_HTML = """<!doctype html>
           p.qty, esc(p.risk_inr), esc(p.vix_regime), esc(p.status), esc(p.expires_at)
         ])
       );
+      const mw = snapshot.market_weather || {};
+      const pr = snapshot.portfolio_risk || {};
+      const nseiTrend = mw.nsei_bullish_sma200 === true
+        ? 'BULL (>200-SMA)'
+        : (mw.nsei_bullish_sma200 === false ? 'DEFENSIVE (<=200-SMA)' : 'N/A');
+      document.getElementById('market-weather').innerHTML = (
+        `<strong>Market Weather:</strong> ^NSEI ${esc(mw.nsei_close ?? 'N/A')} ` +
+        `[${esc(nseiTrend)}] · VIX ${esc(mw.vix_regime ?? 'N/A')} ` +
+        `(${esc(mw.vix_value ?? 'N/A')}) ` +
+        `· Breadth(${esc(mw.universe_name ?? 'N/A')}): ` +
+        `${esc(mw.pct_above_sma50 ?? 'N/A')}% &gt;50-SMA / ` +
+        `${esc(mw.pct_above_sma200 ?? 'N/A')}% &gt;200-SMA · ` +
+        `Flows 5d=${esc(mw.flow_regime_5d ?? 'NO_FLOW_DATA')} / ` +
+        `20d=${esc(mw.flow_regime_20d ?? 'NO_FLOW_DATA')}`
+      );
+      document.getElementById('risk-summary').innerHTML = (
+        `<strong>Risk Cage Readout:</strong> Open=${esc(pr.open_count ?? 0)} ` +
+        `· Portfolio Beta=${esc(pr.portfolio_beta ?? '0.00')} (Cap: 1.35 CALM / 1.00 ELEV) ` +
+        `· Max Pairwise Corr=${esc(pr.max_pairwise_corr ?? 'N/A')} (Cap: 0.75)`
+      );
       document.getElementById('stock-scorecards').innerHTML = tableHtml(
         [
           'Symbol', 'Revenue (Cr)', 'PAT (Cr)', 'Rev YoY %', 'P/E',
-          '52W High %', 'Mom Rank', 'Earnings Warning', 'Health'
+          '52W High %', 'Mom Rank', 'Earnings Warning', 'Smart Money', 'Concall', 'Health'
         ],
         (snapshot.scorecards || []).map(s => [
           esc(s.symbol),
@@ -726,6 +829,8 @@ DASHBOARD_HTML = """<!doctype html>
           s.earnings_within_15_trading_days
             ? 'WARN (' + esc(s.next_earnings_date ?? '') + ')'
             : (s.next_earnings_date ? esc(s.next_earnings_date) : 'OK/NA'),
+          esc(s.smart_money_grade ?? 'NO_DATA'),
+          esc(s.concall_badge ?? 'NO_DATA'),
           esc(s.overall_grade ?? 'NO_DATA')
         ])
       );

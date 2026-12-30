@@ -160,3 +160,47 @@ CREATE TABLE IF NOT EXISTS oms_orders (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS shareholding_patterns (
+    id BIGSERIAL PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    period_end DATE NOT NULL,
+    filing_available_at TIMESTAMPTZ,
+    promoter_pct NUMERIC(8, 4),
+    promoter_pledge_pct NUMERIC(8, 4),
+    fii_fpi_pct NUMERIC(8, 4),
+    dii_mf_pct NUMERIC(8, 4),
+    retail_pct NUMERIC(8, 4),
+    total_shares BIGINT,
+    raw_hash TEXT NOT NULL,
+    ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (symbol, period_end)
+);
+
+CREATE TABLE IF NOT EXISTS fii_dii_daily_flows (
+    trade_date DATE PRIMARY KEY,
+    fii_buy_cr NUMERIC(14, 2),
+    fii_sell_cr NUMERIC(14, 2),
+    fii_net_cr NUMERIC(14, 2),
+    dii_buy_cr NUMERIC(14, 2),
+    dii_sell_cr NUMERIC(14, 2),
+    dii_net_cr NUMERIC(14, 2),
+    regime_label TEXT,
+    source TEXT NOT NULL DEFAULT 'unavailable',
+    fetched_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS concall_documents (
+    id BIGSERIAL PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    doc_type TEXT NOT NULL CHECK (
+        doc_type IN ('CONCALL_TRANSCRIPT', 'INVESTOR_PRESENTATION', 'ANNUAL_REPORT')
+    ),
+    period_label TEXT NOT NULL,
+    published_date DATE,
+    filename TEXT NOT NULL,
+    sha256 TEXT NOT NULL UNIQUE,
+    page_count INTEGER NOT NULL DEFAULT 0,
+    sections_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

@@ -173,7 +173,7 @@ def test_default_brief_writes_full_watchlist_and_single_symbol_uses_suffix(
     delivered: list[str] = []
     monkeypatch.setattr(rdb, "_deliver", lambda msg: delivered.append(msg))
 
-    rc_full = brief_main(["--brain", "antigravity", "--skip-crawl"])
+    rc_full = brief_main(["--brain", "antigravity", "--skip-crawl", "--universe", "watchlist5"])
     assert rc_full == 0
     full_files = list(tmp_path.glob("context_packet_????-??-??.json"))
     assert len(full_files) == 1
@@ -227,6 +227,53 @@ def test_completed_nse_day_cutoff_and_csv_sanitizer() -> None:
     cleaned = sanitize_ohlcv_df(df, date(2026, 12, 28))
     assert len(cleaned) == 1
     assert cleaned["Close"].iloc[0] == 100.5
+
+
+def test_nifty50_sector_coverage_and_universe_breadth() -> None:
+    from extensions.run_daily_brief import compute_universe_breadth
+    from extensions.universe import NIFTY50_SECTOR_MAP, NIFTY50_SYMBOLS
+
+    assert len(NIFTY50_SYMBOLS) == 50
+    sector_map_path = Path(__file__).resolve().parent / "sector_map.json"
+    smap = json.loads(sector_map_path.read_text(encoding="utf-8"))
+    for sym in NIFTY50_SYMBOLS:
+        assert sym in smap, f"Missing {sym} in sector_map.json"
+        assert smap[sym] == NIFTY50_SECTOR_MAP[sym]
+
+    tech_map = {
+        "HDFCBANK": {
+            "available": True,
+            "above_sma50": True,
+            "above_sma200": True,
+            "momentum_score_63d": "0.9000",
+        },
+        "ICICIBANK": {
+            "available": True,
+            "above_sma50": True,
+            "above_sma200": False,
+            "momentum_score_63d": "0.7000",
+        },
+        "TCS": {
+            "available": True,
+            "above_sma50": False,
+            "above_sma200": False,
+            "momentum_score_63d": "0.1000",
+        },
+    }
+    breadth = compute_universe_breadth(
+        tech_map,
+        sector_map=smap,
+        universe_name="nifty50",
+        shortlisted_count=2,
+        earnings_warn_count=1,
+    )
+    assert breadth["available_symbols"] == 3
+    assert breadth["pct_above_sma50"] == "66.67"
+    assert breadth["pct_above_sma200"] == "33.33"
+    assert breadth["top_sectors_by_momentum"][0]["sector"] == "BANKING"
+    assert breadth["top_sectors_by_momentum"][0]["avg_momentum"] == "0.8000"
+    assert breadth["earnings_within_15d_count"] == 1
+
 
 
 

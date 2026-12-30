@@ -48,13 +48,21 @@ from extensions.data_mcp_server import (  # noqa: E402
     get_past_lessons,
     get_verified_financials,
 )
+from extensions.flow_tracker import (  # noqa: E402
+    fetch_and_store_daily_flows,
+    get_flow_regime_summary,
+)
 from extensions.fundamental_insights import build_stock_scorecard  # noqa: E402
 from extensions.notifier import _deliver  # noqa: E402
 from extensions.paper_ledger import PaperLedger  # noqa: E402
 from extensions.regime_guard import get_current_regime  # noqa: E402
+from extensions.universe import NIFTY50_SECTOR_MAP, UNIVERSES, WATCHLIST5_SYMBOLS  # noqa: E402
 
 IST = ZoneInfo("Asia/Kolkata")
 CRORE = Decimal("10000000")
+SHORTLIST_TOP_N = 8
+MIN_SCAN_ADV_CRORE = Decimal("25")
+MAX_SCAN_ANN_VOL = Decimal("0.55")
 
 REPORTS_DIR = REPO_ROOT / "reports"
 LLM_KEY_VARS = (
@@ -167,9 +175,40 @@ def _compute_symbol_technicals(symbol: str, *, refresh_csv: bool = True) -> dict
     data_as_of_date = (
         last_idx.date() if hasattr(last_idx, "date") else pd.to_datetime(last_idx).date()
     )
-    closes = [Decimal(str(x)) for x in df["Close"].tail(30)]
+    closes_all = [Decimal(str(x)) for x in df["Close"].dropna()]
+    closes = closes_all[-30:]
     highs = [Decimal(str(x)) for x in df["High"].tail(20)]
     lows = [Decimal(str(x)) for x in df["Low"].tail(20)]
+    last_close = closes[-1]
+    sma_50 = (
+        (sum(closes_all[-50:], Decimal("0")) / Decimal("50")).quantize(q2, rounding=ROUND_HALF_UP)
+        if len(closes_all) >= 50
+        else None
+    )
+    sma_100 = (
+        (sum(closes_all[-100:], Decimal("0")) / Decimal("100")).quantize(q2, rounding=ROUND_HALF_UP)
+        if len(closes_all) >= 100
+        else None
+    )
+    sma_200 = (
+        (sum(closes_all[-200:], Decimal("0")) / Decimal("200")).quantize(q2, rounding=ROUND_HALF_UP)
+        if len(closes_all) >= 200
+        else None
+    )
+    ann_vol_20d: Optional[Decimal] = None
+    if len(closes_all) >= 21:
+        rets = [
+            (closes_all[i] - closes_all[i - 1]) / closes_all[i - 1]
+            for i in range(len(closes_all) - 20, len(closes_all))
+            if closes_all[i - 1] > 0
+        ]
+        if len(rets) >= 2:
+            n_r = Decimal(len(rets))
+            mean_r = sum(rets, Decimal("0")) / n_r
+            var_r = sum(((r - mean_r) ** 2 for r in rets), Decimal("0")) / (n_r - Decimal("1"))
+            ann_vol_20d = (var_r.sqrt() * Decimal("252").sqrt()).quantize(
+                Decimal("0.0001"), rounding=ROUND_HALF_UP
+            )
     tail20 = df.tail(20)
     turnover_vals = [
         Decimal(str(row["Close"]))
@@ -205,8 +244,15 @@ def _compute_symbol_technicals(symbol: str, *, refresh_csv: bool = True) -> dict
     mom_score = compute_momentum_score(hist_bars, lookback_days=63)
     return {
         "available": True,
-        "last_close": str(closes[-1].quantize(q2, rounding=ROUND_HALF_UP)),
+        "last_close": str(last_close.quantize(q2, rounding=ROUND_HALF_UP)),
         "ema_20": str(ema.quantize(q2, rounding=ROUND_HALF_UP)),
+        "sma_50": str(sma_50) if sma_50 is not None else None,
+        "sma_100": str(sma_100) if sma_100 is not None else None,
+        "sma_200": str(sma_200) if sma_200 is not None else None,
+        "above_sma50": (last_close > sma_50) if sma_50 is not None else None,
+        "above_sma100": (last_close > sma_100) if sma_100 is not None else None,
+        "above_sma200": (last_close > sma_200) if sma_200 is not None else None,
+        "ann_vol_20d": str(ann_vol_20d) if ann_vol_20d is not None else None,
         "atr_14": str(atr.quantize(q2, rounding=ROUND_HALF_UP)),
         "high_20d": str(max(highs).quantize(q2, rounding=ROUND_HALF_UP)),
         "low_20d": str(min(lows).quantize(q2, rounding=ROUND_HALF_UP)),
@@ -245,6 +291,120 @@ def _compute_nsei_regime_status(*, refresh_csv: bool = True) -> dict[str, Any]:
     }
 
 
+def compute_universe_breadth(
+    tech_map: dict[str, dict[str, Any]],
+    *,
+    sector_map: Optional[dict[str, str]] = None,
+    universe_name: str = "nifty50",
+    shortlisted_count: int = 0,
+    earnings_warn_count: int = 0,
+) -> dict[str, Any]:
+    """Compute compact Decimal breadth summary across the scanned universe."""
+    smap = sector_map or NIFTY50_SECTOR_MAP
+    q2 = Decimal("0.01")
+    avail = [t for t in tech_map.values() if t.get("available")]
+    total_avail = len(avail)
+    sma50_flags = [t["above_sma50"] for t in avail if t.get("above_sma50") is not None]
+    sma200_flags = [t["above_sma200"] for t in avail if t.get("above_sma200") is not None]
+    pct_50 = (
+        str(
+            (Decimal(sum(1 for f in sma50_flags if f)) * Decimal("100") / Decimal(len(sma50_flags)))
+            .quantize(q2, rounding=ROUND_HALF_UP)
+        )
+        if sma50_flags
+        else None
+    )
+    pct_200 = (
+        str(
+            (
+                Decimal(sum(1 for f in sma200_flags if f))
+                * Decimal("100")
+                / Decimal(len(sma200_flags))
+            ).quantize(q2, rounding=ROUND_HALF_UP)
+        )
+        if sma200_flags
+        else None
+    )
+    sector_scores: dict[str, list[Decimal]] = {}
+    for sym, t in tech_map.items():
+        sc = t.get("momentum_score_63d")
+        if sc is None:
+            continue
+        sec = smap.get(sym, "UNKNOWN")
+        sector_scores.setdefault(sec, []).append(Decimal(str(sc)))
+    top_sectors = sorted(
+        [
+            {
+                "sector": sec,
+                "avg_momentum": str(
+                    (sum(vals, Decimal("0")) / Decimal(len(vals))).quantize(
+                        Decimal("0.0001"), rounding=ROUND_HALF_UP
+                    )
+                ),
+                "count": len(vals),
+            }
+            for sec, vals in sector_scores.items()
+        ],
+        key=lambda x: (-Decimal(x["avg_momentum"]), x["sector"]),
+    )[:5]
+    return {
+        "universe_name": universe_name,
+        "total_symbols": len(tech_map),
+        "available_symbols": total_avail,
+        "pct_above_sma50": pct_50,
+        "pct_above_sma200": pct_200,
+        "top_sectors_by_momentum": top_sectors,
+        "shortlisted_count": shortlisted_count,
+        "earnings_within_15d_count": earnings_warn_count,
+    }
+
+
+def _fetch_open_position_symbols(db_dsn: str) -> list[str]:
+    try:
+        import psycopg
+
+        with psycopg.connect(db_dsn, connect_timeout=2) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT DISTINCT symbol FROM paper_positions WHERE status = 'OPEN' "
+                    "ORDER BY symbol ASC"
+                )
+                return [str(r[0]).upper() for r in cur.fetchall()]
+    except Exception:
+        return []
+
+
+def _select_shortlist(
+    tech_map: dict[str, dict[str, Any]],
+    *,
+    open_symbols: list[str],
+    top_n: int = SHORTLIST_TOP_N,
+) -> list[str]:
+    """Select Top-N clean momentum leaders plus any currently open paper_positions."""
+    clean: list[tuple[int, str]] = []
+    for sym, t in tech_map.items():
+        if not t.get("available"):
+            continue
+        rank = t.get("momentum_rank")
+        if rank is None:
+            continue
+        if t.get("above_sma100") is False:
+            continue
+        adv_raw = t.get("adv_20d_crore")
+        if adv_raw is not None and Decimal(str(adv_raw)) < MIN_SCAN_ADV_CRORE:
+            continue
+        vol_raw = t.get("ann_vol_20d")
+        if vol_raw is not None and Decimal(str(vol_raw)) > MAX_SCAN_ANN_VOL:
+            continue
+        clean.append((int(rank), sym))
+    clean.sort(key=lambda kv: (kv[0], kv[1]))
+    chosen = [sym for _, sym in clean[:top_n]]
+    for osym in open_symbols:
+        if osym not in chosen:
+            chosen.append(osym)
+    return chosen
+
+
 def write_antigravity_context_packet(
     *,
     trade_date: str,
@@ -255,6 +415,8 @@ def write_antigravity_context_packet(
     technicals_by_sym: dict[str, Any],
     vix_info: dict[str, Any],
     scorecards_by_sym: Optional[dict[str, Any]] = None,
+    universe_breadth: Optional[dict[str, Any]] = None,
+    fii_dii_flows: Optional[dict[str, Any]] = None,
     reports_dir: Optional[Path] = None,
     filename_suffix: Optional[str] = None,
 ) -> Path:
@@ -263,7 +425,7 @@ def write_antigravity_context_packet(
     rdir.mkdir(parents=True, exist_ok=True)
     suffix = f"_{filename_suffix.upper()}" if filename_suffix else ""
     out_path = rdir / f"context_packet_{trade_date}{suffix}.json"
-    packet = {
+    packet: dict[str, Any] = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "trade_date": trade_date,
         "brain": "antigravity",
@@ -280,6 +442,10 @@ def write_antigravity_context_packet(
             for sym in symbols
         },
     }
+    if universe_breadth is not None:
+        packet["universe_breadth"] = universe_breadth
+    if fii_dii_flows is not None:
+        packet["fii_dii_flows"] = fii_dii_flows
     out_path.write_text(json.dumps(packet, indent=2, default=str), encoding="utf-8")
     return out_path
 
@@ -526,6 +692,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Single NSE symbol override (writes context_packet_YYYY-MM-DD_<SYM>.json).",
     )
     parser.add_argument(
+        "--universe",
+        choices=tuple(UNIVERSES.keys()),
+        default=None,
+        help="Named universe preset (default from SKOPAQ_SCAN_UNIVERSE or 'nifty50').",
+    )
+    parser.add_argument(
         "--skip-crawl",
         action="store_true",
         help="Skip the catalyst_worker discovery/fetch cycle.",
@@ -553,15 +725,24 @@ def main(argv: Optional[list[str]] = None) -> int:
     load_dotenv(REPO_ROOT / ".env", override=False)
     args = build_arg_parser().parse_args(argv)
     explicit_single = bool(args.symbol and args.symbol.strip())
+    universe_name = (
+        args.universe or os.environ.get("SKOPAQ_SCAN_UNIVERSE", "nifty50").strip().lower()
+    )
     if explicit_single:
-        symbols = parse_symbols(args.symbol)
+        scan_symbols = parse_symbols(args.symbol)
+        universe_name = "single"
     elif args.symbols is not None:
-        symbols = parse_symbols(args.symbols)
+        scan_symbols = parse_symbols(args.symbols)
+        universe_name = "custom"
+    elif universe_name in UNIVERSES:
+        scan_symbols = list(UNIVERSES[universe_name])
     else:
-        symbols = parse_symbols(DEFAULT_WATCHLIST)
-    if not symbols:
+        scan_symbols = list(WATCHLIST5_SYMBOLS)
+        universe_name = "watchlist5"
+    if not scan_symbols:
         print("No valid symbols provided.", file=sys.stderr)
         return 1
+    symbols = scan_symbols
     packet_suffix = (
         symbols[0]
         if (explicit_single or (args.symbols is not None and len(symbols) == 1))
@@ -585,11 +766,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         selected_brain = "api" if has_llm_api_key() else "antigravity"
 
     if selected_brain == "antigravity":
-        fin_map = {sym: get_verified_financials(sym, quarters=4) for sym in symbols}
-        cat_map = {sym: get_fresh_catalysts(sym, max_age_hours=72, limit=10) for sym in symbols}
-        les_map = {sym: get_past_lessons(sym, limit=5) for sym in symbols}
         tech_map = {sym: _compute_symbol_technicals(sym) for sym in symbols}
-        # Rank universe deterministically by normalized momentum score
+        # Rank entire scanned universe deterministically by normalized momentum score
         ranked_syms = sorted(
             [
                 (s, Decimal(t["momentum_score_63d"]))
@@ -600,6 +778,21 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         for rank_idx, (s, _sc) in enumerate(ranked_syms, 1):
             tech_map[s]["momentum_rank"] = rank_idx
+
+        # For wide scans (> SHORTLIST_TOP_N), enrich only Top-8 clean leaders + open positions
+        if len(symbols) > SHORTLIST_TOP_N:
+            open_syms = _fetch_open_position_symbols(db_dsn)
+            shortlisted = _select_shortlist(tech_map, open_symbols=open_syms, top_n=SHORTLIST_TOP_N)
+            if not shortlisted:
+                shortlisted = [s for s, _ in ranked_syms[:SHORTLIST_TOP_N]] or symbols[
+                    :SHORTLIST_TOP_N
+                ]
+        else:
+            shortlisted = list(symbols)
+
+        fin_map = {sym: get_verified_financials(sym, quarters=4) for sym in shortlisted}
+        cat_map = {sym: get_fresh_catalysts(sym, max_age_hours=72, limit=10) for sym in shortlisted}
+        les_map = {sym: get_past_lessons(sym, limit=5) for sym in shortlisted}
         nsei_status = _compute_nsei_regime_status()
         scorecard_map = {
             sym: build_stock_scorecard(
@@ -608,8 +801,19 @@ def main(argv: Optional[list[str]] = None) -> int:
                 technicals=tech_map.get(sym),
                 nsei_bullish=nsei_status.get("bullish_sma200"),
             )
-            for sym in symbols
+            for sym in shortlisted
         }
+        earn_warn_count = sum(
+            1
+            for sc in scorecard_map.values()
+            if bool((sc.get("valuation") or {}).get("earnings_within_15_trading_days"))
+        )
+        breadth = compute_universe_breadth(
+            tech_map,
+            universe_name=universe_name,
+            shortlisted_count=len(shortlisted),
+            earnings_warn_count=earn_warn_count,
+        )
         reg = get_current_regime()
         vix_info = {
             "regime": reg.regime,
@@ -619,21 +823,27 @@ def main(argv: Optional[list[str]] = None) -> int:
             "source": reg.source,
             "nsei_regime": nsei_status,
         }
+        if not args.skip_crawl:
+            fetch_and_store_daily_flows(db_dsn=db_dsn)
+        fii_dii_summary = get_flow_regime_summary(db_dsn=db_dsn)
         packet_path = write_antigravity_context_packet(
             trade_date=trade_date,
-            symbols=symbols,
+            symbols=shortlisted,
             financials_by_sym=fin_map,
             catalysts_by_sym=cat_map,
             lessons_by_sym=les_map,
             technicals_by_sym=tech_map,
             vix_info=vix_info,
             scorecards_by_sym=scorecard_map,
+            universe_breadth=breadth,
+            fii_dii_flows=fii_dii_summary,
             filename_suffix=packet_suffix,
         )
-        sym_word = "symbol" if len(symbols) == 1 else "symbols"
+        sym_word = "symbol" if len(shortlisted) == 1 else "symbols"
         _deliver(
             f"[CONTEXT PACKET READY] Antigravity brain packet written for "
-            f"{len(symbols)} {sym_word} ({', '.join(symbols)}): {packet_path.name} "
+            f"{len(shortlisted)} {sym_word} (scanned {len(symbols)} in {universe_name}): "
+            f"{', '.join(shortlisted)} -> {packet_path.name} "
             f"(VIX={reg.regime} {reg.vix_value})."
         )
         print(f"Context packet written to: {packet_path}")

@@ -208,3 +208,24 @@ def test_cs_momentum_weekly_rebalance_and_zero_lookahead() -> None:
         rebalance_interval=5,
     )
     assert res["candidate_signals"] <= 1
+
+
+def test_monte_carlo_dd_p95_is_deterministic_and_bounded() -> None:
+    from extensions.backtest_wfa import compute_monte_carlo_dd_p95
+
+    pnls = [
+        Decimal("12000.00"),
+        Decimal("-5000.00"),
+        Decimal("8000.00"),
+        Decimal("-4500.00"),
+        Decimal("-6000.00"),
+        Decimal("15000.00"),
+        Decimal("-3000.00"),
+    ]
+    dd1 = compute_monte_carlo_dd_p95(pnls, starting_capital=Decimal("500000.00"), seed=42)
+    dd2 = compute_monte_carlo_dd_p95(pnls, starting_capital=Decimal("500000.00"), seed=42)
+    assert dd1 is not None
+    assert dd1 == dd2
+    assert Decimal("0.00") < dd1 < Decimal("10.00")
+    assert compute_monte_carlo_dd_p95([Decimal("100.00")]) is None
+
