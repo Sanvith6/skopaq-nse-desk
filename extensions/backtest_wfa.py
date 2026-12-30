@@ -52,6 +52,8 @@ CS_MAX_HOLD_DAYS = 50
 CS_REBALANCE_DAYS = 5
 CS_TOP_N = 4
 TRADING_DAYS_PER_YEAR = Decimal("252")
+IDLE_CASH_ANNUAL_YIELD = Decimal("0.060")  # 6.0% Liquid-ETF / 91-Day T-Bill yield
+MAX_DOWNSIDE_SEMI_DEV = Decimal("0.30")  # 30% annualized downside semi-dev cap
 MIN_ADV_INR = Decimal("250000000")  # Rs 25 Crore 20-day avg daily value
 MAX_ANN_VOL_20D = Decimal("0.55")  # 55% annualized volatility cap
 BOOTSTRAP_RESAMPLES = 1000
@@ -345,6 +347,70 @@ class CrossSectionalMomentumStrategy:
         )
 
 
+def compute_downside_semi_deviation(
+    closes: list[Decimal], window: int = 252
+) -> Optional[Decimal]:
+    """Annualized downside semi-deviation over trailing `window` daily returns (Decimal)."""
+    if len(closes) < 21:
+        return None
+    sub = closes[-(window + 1) :]
+    neg_sq: list[Decimal] = []
+    n_rets = 0
+    for i in range(1, len(sub)):
+        if sub[i - 1] <= Decimal("0"):
+            continue
+        r = (sub[i] - sub[i - 1]) / sub[i - 1]
+        n_rets += 1
+        if r < Decimal("0"):
+            neg_sq.append(r * r)
+    if n_rets < 20:
+        return None
+    mean_neg_sq = sum(neg_sq, Decimal("0")) / Decimal(n_rets)
+    return (mean_neg_sq.sqrt() * TRADING_DAYS_PER_YEAR.sqrt()).quantize(
+        FOUR_DP, rounding=ROUND_HALF_UP
+    )
+
+
+class QualityMomentumStrategy(CrossSectionalMomentumStrategy):
+    """Cross-Sectional Momentum + Price-Quality Consistency & PIT Fundamental guard."""
+
+    name = "quality_momentum"
+
+    def __init__(
+        self,
+        top_n: int = CS_TOP_N,
+        max_downside_dev: Decimal = MAX_DOWNSIDE_SEMI_DEV,
+        pit_quality_fn: Optional[Any] = None,
+    ) -> None:
+        super().__init__(top_n=top_n)
+        self._max_downside_dev = max_downside_dev
+        self._pit_quality_fn = pit_quality_fn
+
+    def rank_universe(
+        self,
+        history_by_sym: dict[str, list[Bar]],
+        params: StrategyParams,
+    ) -> list[tuple[str, Decimal]]:
+        base_ranked = super().rank_universe(history_by_sym, params)
+        filtered: list[tuple[str, Decimal]] = []
+        for sym, score in base_ranked:
+            hist = history_by_sym.get(sym) or []
+            closes = [b.close for b in hist]
+            # 1. Price-quality: positive 6M momentum & bounded 12M downside semi-deviation
+            mom_6m = compute_momentum_score(hist, lookback_days=126)
+            if mom_6m is not None and mom_6m <= Decimal("0"):
+                continue
+            ddev = compute_downside_semi_deviation(closes, window=252)
+            if ddev is not None and ddev > self._max_downside_dev:
+                continue
+            # 2. Optional point-in-time fundamental filter (filing_available_at <= as_of)
+            if self._pit_quality_fn is not None and hist:
+                if not self._pit_quality_fn(sym, hist[-1].trade_date):
+                    continue
+            filtered.append((sym, score))
+        return filtered
+
+
 def compute_annualized_return(total_return_pct: Decimal, trading_days: int) -> Decimal:
     if trading_days <= 0:
         return Decimal("0.00")
@@ -529,6 +595,7 @@ def simulate_window(
     bench_by_date: Optional[dict[date, Decimal]] = None,
     bench_warmup: Optional[list[Decimal]] = None,
     rebalance_interval: int = CS_REBALANCE_DAYS,
+    idle_cash_annual_yield: Decimal = IDLE_CASH_ANNUAL_YIELD,
 ) -> dict[str, Any]:
     """Replay a date slice with strict t-close signal -> t+1-open execution."""
     cage = risk_cage or RiskCage()
@@ -544,6 +611,8 @@ def simulate_window(
     trades: list[ClosedTrade] = []
     equity_curve: list[dict[str, str]] = []
     eq_values: list[Decimal] = []
+    cash_yield_earned = Decimal("0.00")
+    util_samples: list[Decimal] = []
     pending_signals: list[Signal] = []
     candidate_signals = 0
     rejections: Counter[str] = Counter()
@@ -709,6 +778,11 @@ def simulate_window(
             last_bar = history_by_sym[sym][-1]
             open_mtm += _q2(last_bar.close * Decimal(int(pos["qty"])))
         equity = _q2(cash + open_mtm)
+        if cash > Decimal("0") and idle_cash_annual_yield > Decimal("0"):
+            daily_rate = idle_cash_annual_yield / TRADING_DAYS_PER_YEAR
+            cash_yield_earned = _q2(cash_yield_earned + (cash * daily_rate))
+        if equity > Decimal("0"):
+            util_samples.append((open_mtm / equity) * Decimal("100"))
         if equity > daily_peak:
             daily_peak = equity
         eq_values.append(equity)
@@ -806,6 +880,8 @@ def simulate_window(
         "equity_curve": equity_curve,
         "candidate_signals": candidate_signals,
         "rejections": dict(rejections),
+        "cash_yield_earned": cash_yield_earned,
+        "util_samples": util_samples,
     }
 
 
@@ -878,6 +954,7 @@ def run_walk_forward(
     starting_capital: Decimal = STARTING_CAPITAL,
     slippage_bps: Decimal = DEFAULT_SLIPPAGE_BPS,
     bench_by_date: Optional[dict[date, Decimal]] = None,
+    idle_cash_annual_yield: Decimal = IDLE_CASH_ANNUAL_YIELD,
 ) -> dict[str, Any]:
     strat = strategy or CrossSectionalMomentumStrategy()
     grid = param_grid or (
@@ -900,6 +977,8 @@ def run_walk_forward(
     stitched_trades: list[ClosedTrade] = []
     stitched_curve: list[dict[str, str]] = []
     stitched_eq_vals: list[Decimal] = []
+    total_cash_yield = Decimal("0.00")
+    all_util_samples: list[Decimal] = []
     oos_candidates = 0
     oos_rejections: Counter[str] = Counter()
     capital = _q2(starting_capital)
@@ -940,7 +1019,10 @@ def run_walk_forward(
             warmup_history=warmup,
             bench_by_date=bench_by_date,
             bench_warmup=bench_warmup,
+            idle_cash_annual_yield=idle_cash_annual_yield,
         )
+        total_cash_yield = _q2(total_cash_yield + oos_res.get("cash_yield_earned", Decimal("0")))
+        all_util_samples.extend(oos_res.get("util_samples", []))
         oos_candidates += int(oos_res.get("candidate_signals", 0))
         oos_rejections.update(oos_res.get("rejections", {}))
         is_ann = Decimal(is_res["metrics"]["annualized_return_pct"])
@@ -994,6 +1076,21 @@ def run_walk_forward(
     trade_pnls = [t.net_pnl for t in stitched_trades]
     bs_pval = compute_bootstrap_pvalue(trade_pnls)
     mc_dd_95 = compute_monte_carlo_dd_p95(trade_pnls, starting_capital=starting_capital)
+    eq_only_ret = Decimal(stitched_metrics["total_net_return_pct"])
+    cash_swept_ending = _q2(capital + total_cash_yield)
+    cash_swept_ret = (
+        _q2(((cash_swept_ending - starting_capital) / starting_capital) * Decimal("100"))
+        if starting_capital > Decimal("0")
+        else Decimal("0.00")
+    )
+    avg_util = (
+        _q2(sum(all_util_samples, Decimal("0")) / Decimal(len(all_util_samples)))
+        if all_util_samples
+        else Decimal("0.00")
+    )
+    excess_cash_swept = (
+        _q2(cash_swept_ret - bench_return_pct) if bench_return_pct is not None else None
+    )
     dsr_note = (
         "Multiple-testing caution: frozen 6-combo parameter grid evaluated per IS window. "
         f"Observed bootstrap_pvalue={bs_pval if bs_pval is not None else 'N/A'} "
@@ -1007,8 +1104,19 @@ def run_walk_forward(
         "symbols": symbols,
         "window_count": len(window_results),
         "slippage_bps": str(slippage_bps),
+        "idle_cash_annual_yield_pct": str(_q2(idle_cash_annual_yield * Decimal("100"))),
+        "pit_fundamental_filter_note": (
+            "Neutral when historical bitemporal XBRL filings do not reach back 5 years."
+        ),
         "stitched_oos": {
             **stitched_metrics,
+            "equity_only_net_return_pct": str(eq_only_ret),
+            "cash_yield_earned_inr": str(total_cash_yield),
+            "cash_swept_net_return_pct": str(cash_swept_ret),
+            "avg_capital_utilization_pct": str(avg_util),
+            "excess_return_cash_swept_pct": (
+                str(excess_cash_swept) if excess_cash_swept is not None else "N/A"
+            ),
             "is_avg_annualized_return_pct": str(avg_is_ann),
             "oos_annualized_return_pct": str(oos_ann_total),
             "wfe": str(overall_wfe),
@@ -1267,9 +1375,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--years", type=int, default=3, help="Years of history (default: 3)")
     parser.add_argument(
         "--strategy",
-        choices=("cs_momentum", "pullback"),
+        choices=("cs_momentum", "quality_momentum", "pullback"),
         default="cs_momentum",
-        help="Strategy: 'cs_momentum' (default) or 'pullback' (legacy comparison).",
+        help="Strategy: 'cs_momentum', 'quality_momentum', or 'pullback' (legacy).",
+    )
+    parser.add_argument(
+        "--idle-yield",
+        type=str,
+        default=str(IDLE_CASH_ANNUAL_YIELD),
+        help="Annualized yield on idle cash (default: 0.060 = 6.0%% T-bill/liquid ETF).",
     )
     parser.add_argument(
         "--universe",
@@ -1289,11 +1403,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     else:
         symbols = list(DEFAULT_SYMBOLS)
 
-    strat: Strategy = (
-        CrossSectionalMomentumStrategy()
-        if args.strategy == "cs_momentum"
-        else TrendPullbackATRStrategy()
-    )
+    if args.strategy == "quality_momentum":
+        strat: Strategy = QualityMomentumStrategy()
+    elif args.strategy == "cs_momentum":
+        strat = CrossSectionalMomentumStrategy()
+    else:
+        strat = TrendPullbackATRStrategy()
     bars, vix = load_market_data(symbols, args.years, source=args.source)
     nsei_df = _load_or_fetch_csv("^NSEI", "NSEI", args.years)
     bench_by_date: dict[date, Decimal] = {}
@@ -1312,6 +1427,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         strategy=strat,
         slippage_bps=Decimal(args.slippage_bps),
         bench_by_date=bench_by_date,
+        idle_cash_annual_yield=Decimal(args.idle_yield),
     )
     result["strategy"] = args.strategy
     result["universe"] = args.universe or ("custom" if args.symbols else "watchlist")
@@ -1325,9 +1441,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     print(f"\nStitched OOS Walk-Forward Summary ({args.strategy})")
     print("+--------------------------------+--------------------+")
-    print(f"| Total Net Return %             | {s['total_net_return_pct'].rjust(17)}% |")
+    print(f"| Equity-Only Net Return %       | {s['equity_only_net_return_pct'].rjust(17)}% |")
+    print(f"| Cash-Swept Net Return %        | {s['cash_swept_net_return_pct'].rjust(17)}% |")
+    print(f"| Idle Cash Yield Earned (INR)   | {s['cash_yield_earned_inr'].rjust(18)} |")
+    print(f"| Avg Capital Utilization %      | {s['avg_capital_utilization_pct'].rjust(17)}% |")
     print(f"| NIFTY 50 (^NSEI) Return %      | {s['benchmark_return_pct'].rjust(17)}% |")
-    print(f"| Excess Return vs ^NSEI %       | {s['excess_return_pct'].rjust(17)}% |")
+    print(f"| Excess (Cash-Swept vs ^NSEI)   | {s['excess_return_cash_swept_pct'].rjust(17)}% |")
     print(f"| Information Ratio              | {s['information_ratio'].rjust(18)} |")
     print(f"| Bootstrap p-value (mean > 0)   | {s['bootstrap_pvalue'].rjust(18)} |")
     print(f"| Avg IS Annualized Return %     | {s['is_avg_annualized_return_pct'].rjust(17)}% |")

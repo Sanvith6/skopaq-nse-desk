@@ -204,3 +204,15 @@ CREATE TABLE IF NOT EXISTS concall_documents (
     sections_json JSONB NOT NULL DEFAULT '{}'::jsonb,
     ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Provenance & cash-flow extensions on quarterly_financials (idempotent)
+ALTER TABLE quarterly_financials
+    ADD COLUMN IF NOT EXISTS data_source TEXT NOT NULL DEFAULT 'EXCHANGE_XBRL';
+ALTER TABLE quarterly_financials
+    ADD COLUMN IF NOT EXISTS operating_cash_flow NUMERIC(18, 2);
+ALTER TABLE quarterly_financials
+    ADD COLUMN IF NOT EXISTS free_cash_flow NUMERIC(18, 2);
+ALTER TABLE quarterly_financials
+    ADD COLUMN IF NOT EXISTS total_debt NUMERIC(18, 2);
+ALTER TABLE quarterly_financials
+    ADD COLUMN IF NOT EXISTS total_equity NUMERIC(18, 2);

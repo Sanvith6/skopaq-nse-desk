@@ -177,16 +177,20 @@ def check_mcp_contract_health() -> CheckResult:
                 "get_beginner_stock_scorecard",
                 "get_smart_money_signals",
                 "get_concall_highlights",
+                "research_any_company",
             }
             missing = expected_tools - tools
             assert not missing, f"Missing MCP tool(s): {sorted(missing)}"
 
-            # Verify Champion extension modules import cleanly
+            # Verify Champion & Universal Researcher extension modules import cleanly
             __import__("extensions.universe")
             __import__("extensions.portfolio_risk")
             __import__("extensions.shp_ingest")
             __import__("extensions.flow_tracker")
             __import__("extensions.concall_ingest")
+            __import__("extensions.auto_fundamentals")
+            __import__("extensions.bse_filings_fetcher")
+            __import__("extensions.research_company")
 
             fin_res = await client.call_tool(
                 "get_verified_financials",
@@ -250,7 +254,7 @@ def check_mcp_contract_health() -> CheckResult:
     return CheckResult(
         "Full MCP Contract",
         True,
-        "All 6 MCP tools verified (financials, catalysts, lessons, scorecard, SHP, concall)",
+        "All 7 MCP tools verified (+ auto_fundamentals, bse_filings_fetcher, research_company)",
     )
 
 

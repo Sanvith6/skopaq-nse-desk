@@ -28,6 +28,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from extensions.approval_cli import enqueue_proposal  # noqa: E402
+from extensions.auto_fundamentals import sync_company_financials  # noqa: E402
 from extensions.backtest_wfa import (  # noqa: E402
     Bar,
     _needs_csv_refresh,
@@ -36,6 +37,7 @@ from extensions.backtest_wfa import (  # noqa: E402
     most_recent_completed_nse_day,
     sanitize_ohlcv_df,
 )
+from extensions.bse_filings_fetcher import fetch_bse_company_pdfs  # noqa: E402
 from extensions.catalyst_worker import (  # noqa: E402
     DEFAULT_DB_DSN,
     RunStats,
@@ -790,6 +792,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         else:
             shortlisted = list(symbols)
 
+        if not args.skip_crawl:
+            for sym in shortlisted:
+                fin_chk = get_verified_financials(sym, quarters=1)
+                if fin_chk.get("quarters_returned", 0) == 0:
+                    sync_company_financials(sym, db_dsn=db_dsn)
+                fetch_bse_company_pdfs(sym, max_pdfs=2, db_dsn=db_dsn)
         fin_map = {sym: get_verified_financials(sym, quarters=4) for sym in shortlisted}
         cat_map = {sym: get_fresh_catalysts(sym, max_age_hours=72, limit=10) for sym in shortlisted}
         les_map = {sym: get_past_lessons(sym, limit=5) for sym in shortlisted}

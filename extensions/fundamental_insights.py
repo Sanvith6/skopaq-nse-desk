@@ -105,7 +105,8 @@ def compute_xbrl_metrics(rows: list[tuple[Any, ...]]) -> dict[str, Any]:
             "debt_equity_ratio": None,
         }
 
-    p_end, rev_raw, pat_raw, ebitda_raw, de_raw, filing_avail, src = rows[0]
+    p_end, rev_raw, pat_raw, ebitda_raw, de_raw, filing_avail, src = rows[0][:7]
+    data_source = rows[0][7] if len(rows[0]) >= 8 and rows[0][7] else "EXCHANGE_XBRL"
     rev = _to_decimal(rev_raw)
     pat = _to_decimal(pat_raw)
     ebitda = _to_decimal(ebitda_raw)
@@ -131,6 +132,7 @@ def compute_xbrl_metrics(rows: list[tuple[Any, ...]]) -> dict[str, Any]:
             filing_avail.isoformat() if isinstance(filing_avail, datetime) else None
         ),
         "source_file": src,
+        "data_source": data_source,
         "revenue_cr": str(_q2(rev / CRORE)) if rev is not None else None,
         "pat_cr": str(_q2(pat / CRORE)) if pat is not None else None,
         "ebitda_cr": str(_q2(ebitda / CRORE)) if ebitda is not None else None,
@@ -153,7 +155,8 @@ def _query_xbrl_rows(symbol: str, db_dsn: Optional[str] = None) -> list[tuple[An
             ebitda,
             debt_equity_ratio,
             filing_available_at,
-            source_file
+            source_file,
+            data_source
         FROM quarterly_financials
         WHERE symbol = %s
         ORDER BY period_end DESC

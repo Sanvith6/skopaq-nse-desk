@@ -229,3 +229,45 @@ def test_monte_carlo_dd_p95_is_deterministic_and_bounded() -> None:
     assert Decimal("0.00") < dd1 < Decimal("10.00")
     assert compute_monte_carlo_dd_p95([Decimal("100.00")]) is None
 
+
+def test_idle_cash_yield_and_quality_momentum_zero_lookahead() -> None:
+    from extensions.backtest_wfa import (
+        QualityMomentumStrategy,
+        compute_downside_semi_deviation,
+    )
+
+    # Idle-cash T-bill yield math in Decimal: 500,000 * (0.06 / 252) * 5 days
+    bars = {
+        "RELIANCE": {
+            date(2025, 1, 1) + timedelta(days=i): Bar(
+                date(2025, 1, 1) + timedelta(days=i),
+                Decimal("1000.00"),
+                Decimal("1005.00"),
+                Decimal("995.00"),
+                Decimal("1000.00"),
+                1000000,
+            )
+            for i in range(10)
+        }
+    }
+    dts = sorted(bars["RELIANCE"])
+    res = simulate_window(
+        symbols=["RELIANCE"],
+        bars_by_symbol=bars,
+        vix_by_date={d: Decimal("12.00") for d in dts},
+        dates=dts[:5],
+        params=StrategyParams(lookback_days=63, trail_atr_mult=Decimal("3.0")),
+        strategy=QualityMomentumStrategy(),
+        idle_cash_annual_yield=Decimal("0.060"),
+    )
+    assert res["cash_yield_earned"] > Decimal("590.00")
+    assert res["cash_yield_earned"] < Decimal("600.00")
+    assert len(res["util_samples"]) == 5
+
+    # Downside semi-dev flags erratic drops vs steady climb
+    steady = [Decimal(str(100 + i)) for i in range(60)]
+    choppy = [Decimal("100") if i % 2 == 0 else Decimal("92") for i in range(60)]
+    assert compute_downside_semi_deviation(steady) == Decimal("0.0000")
+    assert compute_downside_semi_deviation(choppy) > Decimal("0.30")
+
+

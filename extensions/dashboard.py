@@ -616,6 +616,16 @@ DASHBOARD_HTML = """<!doctype html>
   <section id="tab1" class="panel active">
     <div id="market-weather" class="kpi" style="margin-bottom:12px;"></div>
     <div id="risk-summary" class="kpi" style="margin-bottom:12px;"></div>
+    <div class="kpi" style="margin-bottom:12px;">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <strong>Research Any NSE Company:</strong>
+        <input id="res-sym" type="text" placeholder="e.g. TCS, BEL, TRENT"
+          style="background:#0f172a;color:#f1f5f9;border:1px solid #334155;
+                 border-radius:6px;padding:5px 8px;width:190px;" />
+        <button class="refresh" onclick="runCompanyResearch()">Research</button>
+      </div>
+      <div id="res-output" class="muted" style="margin-top:8px;"></div>
+    </div>
     <h2>Open Positions</h2>
     <div id="open-pos"></div>
     <h3>Per-Sector Open Exposure (Cap: 2 positions / 35% equity)</h3>
@@ -929,9 +939,11 @@ DASHBOARD_HTML = """<!doctype html>
         ` · Data End: ${esc(wfa.data_end_date ?? 'N/A')}` +
         ` · <strong>WFE: <span class="${cls}">` +
         `${esc(s.wfe)} (${esc(s.wfe_status)})</span></strong>` +
-        ` · Net Return: ${esc(s.total_net_return_pct)}%` +
+        ` · Equity-Only: ${esc(s.equity_only_net_return_pct ?? s.total_net_return_pct)}%` +
+        ` · Cash-Swept: ${esc(s.cash_swept_net_return_pct ?? s.total_net_return_pct)}%` +
+        ` · Util: ${esc(s.avg_capital_utilization_pct ?? 'N/A')}%` +
         ` · NIFTY 50: ${esc(s.benchmark_return_pct ?? 'N/A')}%` +
-        ` · Alpha: ${esc(s.excess_return_pct ?? 'N/A')}%` +
+        ` · Alpha(Swept): ${esc(s.excess_return_cash_swept_pct ?? s.excess_return_pct ?? 'N/A')}%` +
         ` · IR: ${esc(s.information_ratio ?? 'N/A')}` +
         ` · Bootstrap p: ${esc(s.bootstrap_pvalue ?? 'N/A')}` +
         ` · OOS Ann: ${esc(s.oos_annualized_return_pct)}%` +
@@ -969,6 +981,39 @@ DASHBOARD_HTML = """<!doctype html>
       );
     }
 
+    async function runCompanyResearch() {
+      const raw = (document.getElementById('res-sym').value || '').trim().toUpperCase();
+      const out = document.getElementById('res-output');
+      if (!raw) { out.textContent = 'Enter an NSE symbol.'; return; }
+      out.textContent = `Researching ${raw}…`;
+      try {
+        const resp = await fetch(`/api/research/${encodeURIComponent(raw)}`);
+        const data = await resp.json();
+        if (!resp.ok) {
+          out.textContent = `Error: ${data.detail || resp.statusText}`;
+          return;
+        }
+        const f = data.forensics || {};
+        const t = data.technicals || {};
+        const sc = (data.scorecard || {}).valuation || {};
+        const bullets = (data.takeaways || []).map(b => `<li>${esc(b)}</li>`).join('');
+        out.innerHTML = (
+          `<strong>${esc(data.symbol)} (${esc(data.sector)})</strong> — ` +
+          `Verdict: <strong>${esc(data.verdict)}</strong> · ` +
+          `OCF/PAT: ${esc((f.cashflow_quality || {}).status)} · ` +
+          `Growth: ${esc((f.growth_trajectory || {}).label)} · ` +
+          `Margins: ${esc((f.margin_discipline || {}).label)} · ` +
+          `P/E: ${esc(sc.pe_ratio ?? 'N/A')} · ` +
+          `RS 3M: ${esc(t.rs_63d_pct ?? 'N/A')}% · ` +
+          `Concalls: ${esc((data.concalls || {}).doc_count ?? 0)} PDF(s) · ` +
+          `Sources: ${esc((data.provenance || []).join(', ') || 'NONE')}` +
+          `<ul style="margin:6px 0 0 18px;">${bullets}</ul>`
+        );
+      } catch (err) {
+        out.textContent = `Request failed: ${err}`;
+      }
+    }
+
     loadData();
   </script>
 </body>
@@ -984,3 +1029,24 @@ def index() -> HTMLResponse:
 @app.get("/api/snapshot")
 def api_snapshot() -> dict[str, Any]:
     return fetch_dashboard_snapshot()
+
+
+@app.get("/api/research/{symbol}")
+def api_research(symbol: str) -> dict[str, Any]:
+    from fastapi import HTTPException
+
+    from extensions.research_company import REPORTS_DIR, research_company, validate_symbol
+
+    try:
+        sym = validate_symbol(symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Fast local JSON cache check before invoking research_company()
+    cached_files = sorted(REPORTS_DIR.glob(f"company_research_{sym}_*.json"))
+    if cached_files:
+        try:
+            return json.loads(cached_files[-1].read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return research_company(sym, db_dsn=_db_dsn())

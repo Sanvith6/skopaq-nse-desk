@@ -103,7 +103,8 @@ def get_verified_financials(symbol: str, quarters: int = 4) -> dict[str, Any]:
             ebitda,
             debt_equity_ratio,
             source_file,
-            filing_available_at
+            filing_available_at,
+            data_source
         FROM quarterly_financials
         WHERE symbol = %s
         ORDER BY period_end DESC
@@ -116,7 +117,16 @@ def get_verified_financials(symbol: str, quarters: int = 4) -> dict[str, Any]:
             rows = cur.fetchall()
 
     records: list[dict[str, Any]] = []
-    for period_end, revenue, pat, ebitda, debt_equity_ratio, source_file, filing_avail in rows:
+    for (
+        period_end,
+        revenue,
+        pat,
+        ebitda,
+        debt_equity_ratio,
+        source_file,
+        filing_avail,
+        data_source,
+    ) in rows:
         period_str = (
             period_end.isoformat() if isinstance(period_end, date) else str(period_end)
         )
@@ -129,6 +139,7 @@ def get_verified_financials(symbol: str, quarters: int = 4) -> dict[str, Any]:
                 "debt_equity_ratio": _format_ratio(debt_equity_ratio),
                 "source_file": source_file,
                 "filing_available_at": _format_ts(filing_avail) or None,
+                "data_source": data_source or "EXCHANGE_XBRL",
             }
         )
 
@@ -344,6 +355,14 @@ def get_concall_highlights(symbol: str, max_docs: int = 2) -> dict[str, Any]:
     from extensions.concall_ingest import get_concall_documents_for_mcp
 
     return get_concall_documents_for_mcp(symbol, max_docs=max_docs, db_dsn=_get_db_dsn())
+
+
+@mcp.tool()
+def research_any_company(symbol: str) -> dict[str, Any]:
+    """Run on-demand forensic earnings-quality & deep research dossier for ANY NSE stock."""
+    from extensions.research_company import research_company
+
+    return research_company(symbol, db_dsn=_get_db_dsn())
 
 
 if __name__ == "__main__":

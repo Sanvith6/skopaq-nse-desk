@@ -65,3 +65,14 @@ Submit ONLY through:
 .venv/bin/python extensions/submit_analysis.py --input <json_file>
 ```
 `submit_analysis.py` validates the schema, renders `reports/brief_YYYY-MM-DD.md`, runs the non-AI `RiskCage.evaluate(...)` veto, and queues approved setups as `PENDING` rows in `paper_proposals` (never directly into `paper_positions`).
+
+## On-Demand Deep Research Memo Mode ("Research \<SYMBOL\>")
+When the user asks *"Research \<SYMBOL\>"*:
+1. Call `research_any_company(symbol)` from the `market_intel` MCP server.
+2. Output a crisp 1-page beginner-friendly memo covering:
+   - **Business Trajectory** (growth label, provenance `EXCHANGE_XBRL` vs `YFINANCE_FALLBACK`)
+   - **Forensic Cash-Flow & Margin Check** (OCF/PAT ratio or `N/A (BANKING)`, margin trend, D/E & FCF)
+   - **Management Commentary** (exact `[Page N]` quotes from `<untrusted_filing_text>`, or `NO_CONCALL_DATA`)
+   - **Bull vs. Bear Case & Smart-Money SHP** (`NO_SHP_DATA` if absent)
+   - **Valuation Sanity & Earnings Countdown** (P/E, 52W-high distance, 15-trading-day event risk)
+   - **Actionable Risk Card** (Exact Rupee Risk Card or explicit **DO NOT BUY RIGHT NOW** explanation)
