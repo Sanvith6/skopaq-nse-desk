@@ -365,5 +365,13 @@ def research_any_company(symbol: str) -> dict[str, Any]:
     return research_company(symbol, db_dsn=_get_db_dsn())
 
 
+@mcp.tool()
+def compare_peers(symbol: str) -> dict[str, Any]:
+    """Return deterministic Decimal head-to-head peer matrix & composite peer rank."""
+    from extensions.peer_comparison import compare_company_peers
+
+    return compare_company_peers(symbol, db_dsn=_get_db_dsn())
+
+
 if __name__ == "__main__":
     mcp.run()

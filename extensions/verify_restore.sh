@@ -10,6 +10,10 @@ PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
 
 cd "${REPO_ROOT}"
 
+# shellcheck source=extensions/_wait_for_infra.sh
+source "${REPO_ROOT}/extensions/_wait_for_infra.sh"
+wait_for_infra 60
+
 cleanup() {
   docker compose -f "${COMPOSE_FILE}" exec -T postgres \
     psql -U trader -d postgres -v ON_ERROR_STOP=0 \

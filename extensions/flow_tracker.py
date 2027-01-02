@@ -8,7 +8,6 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Optional
 
 import psycopg
-import requests
 
 DEFAULT_DB_DSN = "postgresql://trader:trader_dev_password@localhost:5433/market_intel"
 TWO_DP = Decimal("0.01")
@@ -127,18 +126,37 @@ def upsert_daily_flow(
 def fetch_and_store_daily_flows(
     *,
     db_dsn: Optional[str] = None,
-    timeout_sec: int = 8,
+    timeout_sec: int = 12,
+    use_stealth_fallback: bool = True,
 ) -> Optional[dict[str, Any]]:
-    """Best-effort fetch of provisional FII/DII cash-market flows (never crashes callers)."""
+    """Fetch provisional FII/DII cash-market flows via Scrapling (Tier A -> Tier B)."""
+    import json
+
+    from extensions.scrapling_client import fetch_fast, fetch_stealth_json
+
     dsn = db_dsn or os.environ.get("DB_DSN", DEFAULT_DB_DSN)
-    try:
-        resp = requests.get(NSE_FIIDII_API, headers=HEADERS, timeout=timeout_sec)
-        if resp.status_code != 200:
-            return None
-        payload = resp.json()
-        if not isinstance(payload, list) or not payload:
-            return None
-    except Exception:
+    payload: Any = None
+
+    raw_text = fetch_fast(
+        NSE_FIIDII_API,
+        warmup_url="https://www.nseindia.com",
+        timeout_sec=timeout_sec,
+        headers=HEADERS,
+    )
+    if raw_text:
+        try:
+            payload = json.loads(raw_text)
+        except json.JSONDecodeError:
+            payload = None
+
+    if (not isinstance(payload, list) or not payload) and use_stealth_fallback:
+        payload = fetch_stealth_json(
+            "https://www.nseindia.com/reports/fii-dii",
+            "fiidiiTradeReact",
+            timeout_ms=30000,
+        )
+
+    if not isinstance(payload, list) or not payload:
         return None
 
     fii_row: Optional[dict[str, Any]] = None

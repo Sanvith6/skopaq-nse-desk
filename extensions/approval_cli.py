@@ -139,10 +139,37 @@ def list_pending_proposals(db_dsn: Optional[str] = None) -> list[dict[str, Any]]
     ]
 
 
+def _is_nse_live_hours(now_ist: Optional[datetime] = None) -> bool:
+    cur = now_ist or datetime.now(IST)
+    if cur.weekday() >= 5:
+        return False
+    mins = cur.hour * 60 + cur.minute
+    return (9 * 60 + 15) <= mins <= (15 * 60 + 30)
+
+
+def _lookup_reference_price(symbol: str) -> tuple[Optional[Decimal], str]:
+    """Return latest completed EOD close from local CSV cache without crashing."""
+    hist_dir = Path(__file__).resolve().parent.parent / "data" / "historical"
+    matches = sorted(hist_dir.glob(f"{symbol.strip().upper()}_*.csv")) if hist_dir.exists() else []
+    if not matches:
+        return None, "NO_REFERENCE_PRICE"
+    try:
+        lines = matches[-1].read_text(encoding="utf-8").strip().splitlines()
+        if len(lines) < 2:
+            return None, "NO_REFERENCE_PRICE"
+        cols = lines[-1].split(",")
+        val = Decimal(cols[4]).quantize(Decimal("0.01"))
+        tag = "LIVE_MARKET_CACHE" if _is_nse_live_hours() else "AFTER_HOURS_CLOSE_REFERENCE"
+        return val, tag
+    except Exception:
+        return None, "NO_REFERENCE_PRICE"
+
+
 def approve_proposal(
     proposal_id: int,
     *,
     note: str = "",
+    live_price: Optional[Decimal] = None,
     db_dsn: Optional[str] = None,
     regime_override: Optional[VixRegime] = None,
 ) -> tuple[bool, Optional[int], str]:
@@ -188,6 +215,50 @@ def approve_proposal(
                 )
                 conn.commit()
                 return False, None, f"Proposal #{proposal_id} has expired."
+
+            # Pre-open gap-chase & stop-breach guard
+            from extensions.risk_cage import evaluate_entry_gap
+
+            ref_price = live_price
+            ref_tag = "MANUAL_LIVE_PRICE"
+            if ref_price is None:
+                ref_price, ref_tag = _lookup_reference_price(sym)
+
+            if ref_price is not None:
+                gap_ok, gap_code, gap_details = evaluate_entry_gap(
+                    entry,
+                    stop,
+                    target,
+                    ref_price,
+                    min_rr=cage.regime.min_rr,
+                    side=side,
+                )
+                gap_details["price_reference"] = ref_tag
+                if not gap_ok:
+                    cage._log_event(
+                        conn,
+                        symbol=sym,
+                        action=side,
+                        decision="REJECTED",
+                        reason=f"[HITL #{proposal_id}] {gap_code}",
+                        details=gap_details,
+                    )
+                    cur.execute(
+                        """
+                        UPDATE paper_proposals
+                        SET status = 'REJECTED', decided_at = %s, decision_note = %s
+                        WHERE id = %s
+                        """,
+                        (now_utc, f"{gap_code}: {gap_details}", proposal_id),
+                    )
+                    conn.commit()
+                    return (
+                        False,
+                        None,
+                        f"Gap guard blocked proposal #{proposal_id}: {gap_code} "
+                        f"(gap={gap_details.get('gap_pct')}%, "
+                        f"live_rr={gap_details.get('live_rr')}, ref={ref_tag})",
+                    )
 
             # Load state & open positions inside the SAME transaction
             state, open_positions = cage._get_state_and_open(conn)
@@ -379,6 +450,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_app = sub.add_parser("approve", help="Approve a PENDING proposal atomically.")
     p_app.add_argument("proposal_id", type=int)
     p_app.add_argument("--note", type=str, default="")
+    p_app.add_argument(
+        "--live-price",
+        type=str,
+        default=None,
+        help="Optional live market price for pre-open gap-chase & R:R check.",
+    )
 
     p_rej = sub.add_parser("reject", help="Reject a PENDING proposal.")
     p_rej.add_argument("proposal_id", type=int)
@@ -408,7 +485,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
     if args.cmd == "approve":
-        ok, _pos_id, msg = approve_proposal(args.proposal_id, note=args.note)
+        lp = Decimal(args.live_price) if args.live_price is not None else None
+        ok, _pos_id, msg = approve_proposal(args.proposal_id, note=args.note, live_price=lp)
         print(msg)
         return 0 if ok else 1
 

@@ -366,3 +366,59 @@ def test_correlation_cap_and_portfolio_beta_cap() -> None:
     assert code_b == "PORTFOLIO_BETA_CAP"
     assert "PORTFOLIO_BETA_CAP" in reason_b
 
+
+def test_evaluate_entry_gap_stop_breach_chase_and_degraded_rr() -> None:
+    from extensions.risk_cage import evaluate_entry_gap
+
+    # Normal within gap cap and healthy R:R
+    ok, code, det = evaluate_entry_gap(
+        Decimal("1000.00"),
+        Decimal("950.00"),
+        Decimal("1120.00"),
+        Decimal("1005.00"),
+        max_gap_chase_pct=Decimal("1.50"),
+        min_rr=Decimal("1.50"),
+    )
+    assert ok is True
+    assert code == "GAP_OK"
+    assert det["gap_pct"] == "0.50"
+
+    # Gap-down stop breach
+    ok_sb, code_sb, det_sb = evaluate_entry_gap(
+        Decimal("1000.00"),
+        Decimal("950.00"),
+        Decimal("1120.00"),
+        Decimal("948.00"),
+        min_rr=Decimal("1.50"),
+    )
+    assert ok_sb is False
+    assert code_sb == "GAP_STOP_BREACHED"
+    assert det_sb["live_rr"] == "0.00"
+
+    # Gap-up chase > 1.50%
+    ok_ch, code_ch, det_ch = evaluate_entry_gap(
+        Decimal("1000.00"),
+        Decimal("950.00"),
+        Decimal("1200.00"),
+        Decimal("1020.00"),
+        max_gap_chase_pct=Decimal("1.50"),
+        min_rr=Decimal("1.50"),
+    )
+    assert ok_ch is False
+    assert code_ch == "GAP_CHASE_BLOCKED"
+    assert det_ch["gap_pct"] == "2.00"
+
+    # Within gap cap (1.20%) but degraded live R:R below ELEVATED min_rr (1.75)
+    ok_rr, code_rr, det_rr = evaluate_entry_gap(
+        Decimal("1000.00"),
+        Decimal("950.00"),
+        Decimal("1090.00"),
+        Decimal("1012.00"),
+        max_gap_chase_pct=Decimal("1.50"),
+        min_rr=Decimal("1.75"),
+    )
+    assert ok_rr is False
+    assert code_rr == "GAP_CHASE_BLOCKED"
+    assert Decimal(det_rr["live_rr"]) < Decimal("1.75")
+
+

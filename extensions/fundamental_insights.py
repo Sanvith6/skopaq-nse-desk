@@ -496,9 +496,11 @@ def build_stock_scorecard(
         "trend_momentum": _grade_trend_momentum(technicals, nsei_bullish),
         "event_safety": _grade_event_safety(valuation),
     }
+    from extensions.delivery_tracker import get_latest_delivery_signal
     from extensions.shp_ingest import get_shp_signal
 
     shp = get_shp_signal(sym, db_dsn=db_dsn)
+    delivery = get_latest_delivery_signal(sym, db_dsn=db_dsn)
     pillars["smart_money"] = {
         "grade": shp["grade"],
         "reason": shp["reason"],
@@ -509,5 +511,6 @@ def build_stock_scorecard(
         "xbrl": xbrl,
         "valuation": valuation,
         "smart_money": shp,
+        "delivery": delivery,
         "pillars": pillars,
     }

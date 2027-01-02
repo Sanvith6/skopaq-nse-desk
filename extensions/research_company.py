@@ -29,6 +29,8 @@ from extensions.bse_filings_fetcher import fetch_bse_company_pdfs  # noqa: E402
 from extensions.concall_ingest import get_concall_documents_for_mcp  # noqa: E402
 from extensions.data_mcp_server import get_fresh_catalysts, get_verified_financials  # noqa: E402
 from extensions.fundamental_insights import build_stock_scorecard  # noqa: E402
+from extensions.macro_sector_radar import get_sector_quadrant_for_sector  # noqa: E402
+from extensions.peer_comparison import compare_company_peers  # noqa: E402
 from extensions.shp_ingest import get_shp_signal  # noqa: E402
 from extensions.universe import NIFTY50_SECTOR_MAP  # noqa: E402
 
@@ -356,6 +358,13 @@ def research_company(
     concalls = get_concall_documents_for_mcp(sym, max_docs=2, db_dsn=dsn)
     if concalls.get("doc_count", 0) > 0:
         provenance_tags.add("BSE_CONCALL_PDF")
+    peer_comp = compare_company_peers(
+        sym,
+        db_dsn=dsn,
+        use_cache=use_cache,
+        allow_network=sync_external,
+    )
+    sector_quad = get_sector_quadrant_for_sector(sector)
 
     earn_15d = bool((scorecard.get("valuation") or {}).get("earnings_within_15_trading_days"))
     verdict, takeaways = classify_verdict(
@@ -404,6 +413,9 @@ def research_company(
         "scorecard": scorecard,
         "financials": financials,
         "smart_money": shp,
+        "delivery": scorecard.get("delivery"),
+        "peer_comparison": peer_comp,
+        "sector_quadrant": sector_quad,
         "catalysts": catalysts,
         "concalls": concalls,
     }

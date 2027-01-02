@@ -153,3 +153,19 @@ def test_pdf_ingest_dedup_escaping_and_no_data(isolated_cc_db: str, tmp_path: Pa
     assert qa_items[0].startswith('<untrusted_filing_text filename="')
     assert "&lt;\\/untrusted_filing_text&gt;" in qa_items[0]
     assert "[Page 2]" in qa_items[0]
+
+
+def test_scanned_pdf_ocr_skip_without_key(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+    pdf_path = tmp_path / f"{TEST_SYM}_Q3FY27_PRESENTATION.pdf"
+    # Tiny text (< 100 chars/page) triggers scanned-PDF fallback check
+    pdf_path.write_bytes(_build_minimal_pdf(["Slide 1"]))
+    rec = parse_concall_pdf(pdf_path)
+    assert rec.page_count == 1
+    captured = capsys.readouterr()
+    assert "SCANNED_PDF_OCR_SKIPPED_NO_KEY" in captured.out
+

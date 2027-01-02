@@ -399,6 +399,9 @@ def fetch_dashboard_snapshot() -> dict[str, Any]:
     except Exception:
         concall_counts = {}
 
+    sector_rotation: dict[str, Any] = {}
+    macro_radar: list[dict[str, Any]] = []
+    fii_dii_flows: dict[str, Any] = {}
     reports_dir = WFA_JSON_PATH.parent
     packet_files = sorted(
         p
@@ -412,6 +415,9 @@ def fetch_dashboard_snapshot() -> dict[str, Any]:
             nsei_r = vr.get("nsei_regime") or {}
             ub = pkt.get("universe_breadth") or {}
             fl = pkt.get("fii_dii_flows") or {}
+            fii_dii_flows = fl
+            sector_rotation = pkt.get("sector_rotation") or {}
+            macro_radar = pkt.get("macro_radar") or []
             market_weather.update(
                 {
                     "nsei_close": nsei_r.get("last_close"),
@@ -429,6 +435,7 @@ def fetch_dashboard_snapshot() -> dict[str, Any]:
                 xbrl = sc.get("xbrl") or {}
                 val = sc.get("valuation") or {}
                 sm = sc.get("smart_money") or (sc.get("pillars") or {}).get("smart_money") or {}
+                dlv = sc.get("delivery") or {}
                 cc_n = concall_counts.get(sym.upper(), 0)
                 stock_scorecards.append(
                     {
@@ -445,6 +452,8 @@ def fetch_dashboard_snapshot() -> dict[str, Any]:
                             val.get("earnings_within_15_trading_days")
                         ),
                         "smart_money_grade": sm.get("grade") or "NO_DATA",
+                        "delivery_pct": dlv.get("delivery_pct"),
+                        "delivery_signal": dlv.get("delivery_signal") or "NO_DELIVERY_DATA",
                         "concall_badge": f"{cc_n} PDF" if cc_n > 0 else "NO_DATA",
                         "overall_grade": sc.get("overall_grade") or "NO_DATA",
                     }
@@ -521,6 +530,9 @@ def fetch_dashboard_snapshot() -> dict[str, Any]:
         "drift": drift_data,
         "scorecards": stock_scorecards,
         "market_weather": market_weather,
+        "fii_dii_flows": fii_dii_flows,
+        "sector_rotation": sector_rotation,
+        "macro_radar": macro_radar,
         "portfolio_risk": portfolio_risk,
         "graduation": {"met": grad_met, "total": grad_total},
     }
@@ -615,6 +627,7 @@ DASHBOARD_HTML = """<!doctype html>
 
   <section id="tab1" class="panel active">
     <div id="market-weather" class="kpi" style="margin-bottom:12px;"></div>
+    <div id="macro-sector-strip" class="kpi" style="margin-bottom:12px;"></div>
     <div id="risk-summary" class="kpi" style="margin-bottom:12px;"></div>
     <div class="kpi" style="margin-bottom:12px;">
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -818,6 +831,20 @@ DASHBOARD_HTML = """<!doctype html>
         `Flows 5d=${esc(mw.flow_regime_5d ?? 'NO_FLOW_DATA')} / ` +
         `20d=${esc(mw.flow_regime_20d ?? 'NO_FLOW_DATA')}`
       );
+      const sr = snapshot.sector_rotation || {};
+      const leads = (sr.top_leaders || []).map(
+        s => `${esc(s.sector)} (${esc(s.quadrant)} 1M:${esc(s.rs_1m_pct)}%)`
+      ).join(', ') || 'N/A';
+      const lags = (sr.bottom_laggards || []).map(
+        s => `${esc(s.sector)} (3M:${esc(s.rs_3m_pct)}%)`
+      ).join(', ') || 'N/A';
+      const mac = (snapshot.macro_radar || []).map(
+        m => `${esc(m.driver)}=${esc(m.last_close)} (${esc(m.chg_21d_pct)}% [${esc(m.impact_tag)}])`
+      ).join(' · ') || 'N/A';
+      document.getElementById('macro-sector-strip').innerHTML = (
+        `<strong>Sector Rotation:</strong> Leaders: ${leads} | Laggards: ${lags}` +
+        `<br/><strong>India Macro (21d):</strong> ${mac}`
+      );
       document.getElementById('risk-summary').innerHTML = (
         `<strong>Risk Cage Readout:</strong> Open=${esc(pr.open_count ?? 0)} ` +
         `· Portfolio Beta=${esc(pr.portfolio_beta ?? '0.00')} (Cap: 1.35 CALM / 1.00 ELEV) ` +
@@ -826,7 +853,8 @@ DASHBOARD_HTML = """<!doctype html>
       document.getElementById('stock-scorecards').innerHTML = tableHtml(
         [
           'Symbol', 'Revenue (Cr)', 'PAT (Cr)', 'Rev YoY %', 'P/E',
-          '52W High %', 'Mom Rank', 'Earnings Warning', 'Smart Money', 'Concall', 'Health'
+          '52W High %', 'Mom Rank', 'Delivery %', 'Earnings Warning',
+          'Smart Money', 'Concall', 'Health'
         ],
         (snapshot.scorecards || []).map(s => [
           esc(s.symbol),
@@ -836,6 +864,7 @@ DASHBOARD_HTML = """<!doctype html>
           s.pe_ratio ?? 'N/A',
           s.distance_from_52w_high_pct ?? 'N/A',
           s.momentum_rank ?? 'N/A',
+          s.delivery_pct ? `${esc(s.delivery_pct)}% (${esc(s.delivery_signal)})` : 'N/A',
           s.earnings_within_15_trading_days
             ? 'WARN (' + esc(s.next_earnings_date ?? '') + ')'
             : (s.next_earnings_date ? esc(s.next_earnings_date) : 'OK/NA'),
@@ -996,18 +1025,42 @@ DASHBOARD_HTML = """<!doctype html>
         const f = data.forensics || {};
         const t = data.technicals || {};
         const sc = (data.scorecard || {}).valuation || {};
+        const dlv = data.delivery || {};
+        const sq = data.sector_quadrant || {};
+        const pc = data.peer_comparison || {};
         const bullets = (data.takeaways || []).map(b => `<li>${esc(b)}</li>`).join('');
+        const peerRows = (pc.peers || []).map(p => [
+          p.peer_rank, esc(p.symbol), p.pe_ratio ?? 'N/A',
+          p.pe_vs_median_pct != null ? `${esc(p.pe_vs_median_pct)}%` : 'N/A',
+          p.roe_pct ?? 'N/A', p.rs_63d_pct ?? 'N/A',
+          p.delivery_pct != null ? `${esc(p.delivery_pct)}%` : 'N/A',
+          p.composite_score ?? 'N/A'
+        ]);
+        const peerTbl = peerRows.length
+          ? `<div style="margin-top:8px;"><strong>Peer Benchmark ` +
+            `(${esc(pc.peer_rank_label || '')} in ${esc(pc.peer_group || '')}, ` +
+            `Median P/E: ${esc(pc.peer_median_pe ?? 'N/A')}):</strong> ` +
+            `${esc(pc.relative_edge_summary || '')}` +
+            tableHtml(
+              ['Rank', 'Symbol', 'P/E', 'vs Med%', 'ROE%', '3M RS%', 'Deliv%', 'Score'],
+              peerRows
+            ) +
+            `</div>`
+          : '';
         out.innerHTML = (
           `<strong>${esc(data.symbol)} (${esc(data.sector)})</strong> — ` +
           `Verdict: <strong>${esc(data.verdict)}</strong> · ` +
           `OCF/PAT: ${esc((f.cashflow_quality || {}).status)} · ` +
           `Growth: ${esc((f.growth_trajectory || {}).label)} · ` +
           `Margins: ${esc((f.margin_discipline || {}).label)} · ` +
+          `Delivery: ${esc(dlv.delivery_pct ?? 'N/A')}% (${esc(dlv.delivery_signal ?? 'N/A')}) · ` +
+          `Sector: ${esc(sq.index ?? 'N/A')} [${esc(sq.quadrant ?? 'UNKNOWN')}] · ` +
           `P/E: ${esc(sc.pe_ratio ?? 'N/A')} · ` +
           `RS 3M: ${esc(t.rs_63d_pct ?? 'N/A')}% · ` +
           `Concalls: ${esc((data.concalls || {}).doc_count ?? 0)} PDF(s) · ` +
           `Sources: ${esc((data.provenance || []).join(', ') || 'NONE')}` +
-          `<ul style="margin:6px 0 0 18px;">${bullets}</ul>`
+          `<ul style="margin:6px 0 0 18px;">${bullets}</ul>` +
+          peerTbl
         );
       } catch (err) {
         out.textContent = `Request failed: ${err}`;

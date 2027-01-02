@@ -1,0 +1,103 @@
+{
+  "IT_SERVICES": [
+    "TCS",
+    "INFY",
+    "HCLTECH",
+    "WIPRO",
+    "TECHM",
+    "LTIM"
+  ],
+  "PRIVATE_BANKS": [
+    "HDFCBANK",
+    "ICICIBANK",
+    "KOTAKBANK",
+    "AXISBANK",
+    "INDUSINDBK"
+  ],
+  "PSU_BANKS": [
+    "SBIN",
+    "BANKBARODA",
+    "PNB",
+    "CANBK"
+  ],
+  "AUTO_OEM": [
+    "MARUTI",
+    "M&M",
+    "TATAMOTORS",
+    "BAJAJ-AUTO",
+    "EICHERMOT",
+    "HEROMOTOCO"
+  ],
+  "PHARMA": [
+    "SUNPHARMA",
+    "CIPLA",
+    "DRREDDY",
+    "DIVISLAB",
+    "APOLLOHOSP"
+  ],
+  "FMCG": [
+    "HINDUNILVR",
+    "ITC",
+    "NESTLEIND",
+    "BRITANNIA",
+    "TATACONSUM"
+  ],
+  "METALS": [
+    "TATASTEEL",
+    "JSWSTEEL",
+    "HINDALCO",
+    "COALINDIA",
+    "VEDL"
+  ],
+  "ENERGY_OG": [
+    "RELIANCE",
+    "ONGC",
+    "NTPC",
+    "POWERGRID",
+    "BPCL"
+  ],
+  "NBFC_FIN": [
+    "BAJFINANCE",
+    "BAJAJFINSV",
+    "JIOFIN",
+    "SHRIRAMFIN",
+    "CHOLAFIN"
+  ],
+  "INSURANCE": [
+    "SBILIFE",
+    "HDFCLIFE",
+    "ICICIPRULI",
+    "ICICIGI"
+  ],
+  "INFRA_CAPGOODS_DEFENCE": [
+    "LT",
+    "BEL",
+    "HAL",
+    "SIEMENS",
+    "ABB"
+  ],
+  "TELECOM": [
+    "BHARTIARTL",
+    "INDUSTOWER",
+    "IDEA"
+  ],
+  "CEMENT": [
+    "ULTRACEMCO",
+    "GRASIM",
+    "AMBUJACEM",
+    "SHREECEM"
+  ],
+  "RETAIL_CONSUMER": [
+    "TITAN",
+    "TRENT",
+    "ASIANPAINT",
+    "ETERNAL",
+    "DMART"
+  ],
+  "PORTS_LOGISTICS_CHEMICALS": [
+    "ADANIPORTS",
+    "ADANIENT",
+    "PIDILITIND",
+    "SRF"
+  ]
+}

@@ -79,6 +79,110 @@ class RiskDecision:
     details: dict[str, Any]
 
 
+def evaluate_entry_gap(
+    proposed_entry: Decimal,
+    stop_loss: Decimal,
+    target_price: Decimal,
+    current_market_price: Decimal,
+    *,
+    max_gap_chase_pct: Decimal = Decimal("1.50"),
+    min_rr: Decimal = MIN_REWARD_TO_RISK,
+    side: str = "LONG",
+) -> tuple[bool, str, dict[str, Any]]:
+    """Deterministic pre-open gap-chase & stop-breach guard (strictly Decimal)."""
+    entry = _q2(proposed_entry)
+    stop = _q2(stop_loss)
+    target = _q2(target_price)
+    cmp_val = _q2(current_market_price)
+    norm_side = side.strip().upper()
+    if entry <= Decimal("0") or cmp_val <= Decimal("0"):
+        return False, "GAP_INVALID_PRICE", {"proposed_entry": str(entry), "cmp": str(cmp_val)}
+
+    is_short = norm_side in ("SHORT", "SELL")
+    if not is_short:
+        gap_pct = _q2(((cmp_val - entry) / entry) * Decimal("100"))
+        if cmp_val <= stop:
+            return (
+                False,
+                "GAP_STOP_BREACHED",
+                {
+                    "proposed_entry": str(entry),
+                    "current_market_price": str(cmp_val),
+                    "stop_loss": str(stop),
+                    "gap_pct": str(gap_pct),
+                    "live_rr": "0.00",
+                },
+            )
+        risk = cmp_val - stop
+        reward = target - cmp_val
+        live_rr = _q2(reward / risk) if risk > Decimal("0") else Decimal("0.00")
+        if gap_pct > max_gap_chase_pct:
+            return (
+                False,
+                "GAP_CHASE_BLOCKED",
+                {
+                    "proposed_entry": str(entry),
+                    "current_market_price": str(cmp_val),
+                    "gap_pct": str(gap_pct),
+                    "max_gap_chase_pct": str(max_gap_chase_pct),
+                    "live_rr": str(live_rr),
+                },
+            )
+        if live_rr < min_rr:
+            return (
+                False,
+                "GAP_CHASE_BLOCKED",
+                {
+                    "proposed_entry": str(entry),
+                    "current_market_price": str(cmp_val),
+                    "gap_pct": str(gap_pct),
+                    "live_rr": str(live_rr),
+                    "min_rr": str(min_rr),
+                },
+            )
+    else:
+        gap_pct = _q2(((entry - cmp_val) / entry) * Decimal("100"))
+        if cmp_val >= stop:
+            return (
+                False,
+                "GAP_STOP_BREACHED",
+                {
+                    "proposed_entry": str(entry),
+                    "current_market_price": str(cmp_val),
+                    "stop_loss": str(stop),
+                    "gap_pct": str(gap_pct),
+                    "live_rr": "0.00",
+                },
+            )
+        risk = stop - cmp_val
+        reward = cmp_val - target
+        live_rr = _q2(reward / risk) if risk > Decimal("0") else Decimal("0.00")
+        if gap_pct > max_gap_chase_pct or live_rr < min_rr:
+            return (
+                False,
+                "GAP_CHASE_BLOCKED",
+                {
+                    "proposed_entry": str(entry),
+                    "current_market_price": str(cmp_val),
+                    "gap_pct": str(gap_pct),
+                    "live_rr": str(live_rr),
+                    "min_rr": str(min_rr),
+                },
+            )
+
+    return (
+        True,
+        "GAP_OK",
+        {
+            "proposed_entry": str(entry),
+            "current_market_price": str(cmp_val),
+            "gap_pct": str(gap_pct),
+            "live_rr": str(live_rr),
+            "min_rr": str(min_rr),
+        },
+    )
+
+
 def _q2(value: Decimal) -> Decimal:
     return value.quantize(TWO_DP, rounding=ROUND_HALF_UP)
 

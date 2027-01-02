@@ -178,6 +178,7 @@ def check_mcp_contract_health() -> CheckResult:
                 "get_smart_money_signals",
                 "get_concall_highlights",
                 "research_any_company",
+                "compare_peers",
             }
             missing = expected_tools - tools
             assert not missing, f"Missing MCP tool(s): {sorted(missing)}"
@@ -191,6 +192,10 @@ def check_mcp_contract_health() -> CheckResult:
             __import__("extensions.auto_fundamentals")
             __import__("extensions.bse_filings_fetcher")
             __import__("extensions.research_company")
+            __import__("extensions.peer_comparison")
+            __import__("extensions.macro_sector_radar")
+            __import__("extensions.scrapling_client")
+            __import__("extensions.delivery_tracker")
 
             fin_res = await client.call_tool(
                 "get_verified_financials",
@@ -254,7 +259,7 @@ def check_mcp_contract_health() -> CheckResult:
     return CheckResult(
         "Full MCP Contract",
         True,
-        "All 7 MCP tools verified (+ auto_fundamentals, bse_filings_fetcher, research_company)",
+        "All 8 MCP tools verified (+ peer_comparison, macro_sector_radar, research_company)",
     )
 
 

@@ -27,6 +27,7 @@ After=network-online.target docker.service
 
 [Service]
 Type=oneshot
+TimeoutStartSec=300
 WorkingDirectory=${REPO_DIR}
 Environment=TZ=Asia/Kolkata
 ExecStart=${exec_start}

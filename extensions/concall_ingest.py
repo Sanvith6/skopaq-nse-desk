@@ -166,6 +166,38 @@ def extract_sections_from_pages(pages: list[str]) -> dict[str, list[str]]:
     return sections
 
 
+def _try_firecrawl_ocr_fallback(pdf_path: Path) -> tuple[Optional[list[str]], str]:
+    """Optional cloud OCR fallback ONLY for scanned PDFs (<100 chars/page) when keyed."""
+    import os
+
+    api_key = os.environ.get("FIRECRAWL_API_KEY", "").strip()
+    if not api_key:
+        return None, "SCANNED_PDF_OCR_SKIPPED_NO_KEY"
+    try:
+        import base64
+
+        import requests
+
+        b64 = base64.b64encode(pdf_path.read_bytes()).decode("ascii")
+        resp = requests.post(
+            "https://api.firecrawl.dev/v1/scrape",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={
+                "url": f"data:application/pdf;base64,{b64}",
+                "formats": ["markdown"],
+            },
+            timeout=30,
+        )
+        if resp.status_code != 200:
+            return None, f"SCANNED_PDF_OCR_HTTP_{resp.status_code}"
+        md = str(((resp.json() or {}).get("data") or {}).get("markdown") or "").strip()
+        if not md:
+            return None, "SCANNED_PDF_OCR_EMPTY"
+        return [md], "SCANNED_PDF_OCR_OK"
+    except Exception as exc:
+        return None, f"SCANNED_PDF_OCR_ERR_{type(exc).__name__}"
+
+
 def parse_concall_pdf(
     pdf_path: Path,
     *,
@@ -178,6 +210,13 @@ def parse_concall_pdf(
 
     reader = PdfReader(str(pdf_path))
     pages = [page.extract_text() or "" for page in reader.pages]
+    avg_chars = (sum(len(p.strip()) for p in pages) / len(pages)) if pages else 0.0
+    if avg_chars < 100.0:
+        ocr_pages, ocr_status = _try_firecrawl_ocr_fallback(pdf_path)
+        if ocr_pages:
+            pages = ocr_pages
+        else:
+            print(f"[CONCALL] {pdf_path.name}: avg_chars={avg_chars:.1f} -> {ocr_status}")
     sections = extract_sections_from_pages(pages)
     pub_dt = published_date or datetime.fromtimestamp(
         pdf_path.stat().st_mtime, tz=timezone.utc

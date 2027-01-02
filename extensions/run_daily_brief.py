@@ -419,6 +419,8 @@ def write_antigravity_context_packet(
     scorecards_by_sym: Optional[dict[str, Any]] = None,
     universe_breadth: Optional[dict[str, Any]] = None,
     fii_dii_flows: Optional[dict[str, Any]] = None,
+    sector_rotation: Optional[dict[str, Any]] = None,
+    macro_radar: Optional[list[dict[str, Any]]] = None,
     reports_dir: Optional[Path] = None,
     filename_suffix: Optional[str] = None,
 ) -> Path:
@@ -448,6 +450,10 @@ def write_antigravity_context_packet(
         packet["universe_breadth"] = universe_breadth
     if fii_dii_flows is not None:
         packet["fii_dii_flows"] = fii_dii_flows
+    if sector_rotation is not None:
+        packet["sector_rotation"] = sector_rotation
+    if macro_radar is not None:
+        packet["macro_radar"] = macro_radar
     out_path.write_text(json.dumps(packet, indent=2, default=str), encoding="utf-8")
     return out_path
 
@@ -834,6 +840,23 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not args.skip_crawl:
             fetch_and_store_daily_flows(db_dsn=db_dsn)
         fii_dii_summary = get_flow_regime_summary(db_dsn=db_dsn)
+        sector_rot_summary: Optional[dict[str, Any]] = None
+        macro_list: Optional[list[dict[str, Any]]] = None
+        try:
+            from extensions.macro_sector_radar import build_macro_sector_radar
+
+            radar = build_macro_sector_radar(
+                use_cache=True,
+                allow_network=not args.skip_crawl,
+            )
+            sector_rot_summary = {
+                "as_of_date": radar.get("as_of_date"),
+                "top_leaders": radar.get("top_leaders", []),
+                "bottom_laggards": radar.get("bottom_laggards", []),
+            }
+            macro_list = radar.get("macro_drivers", [])
+        except Exception:
+            pass
         packet_path = write_antigravity_context_packet(
             trade_date=trade_date,
             symbols=shortlisted,
@@ -845,6 +868,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             scorecards_by_sym=scorecard_map,
             universe_breadth=breadth,
             fii_dii_flows=fii_dii_summary,
+            sector_rotation=sector_rot_summary,
+            macro_radar=macro_list,
             filename_suffix=packet_suffix,
         )
         sym_word = "symbol" if len(shortlisted) == 1 else "symbols"

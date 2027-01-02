@@ -63,7 +63,7 @@ VALUES (
     %(free_cash_flow)s,
     %(total_debt)s,
     %(total_equity)s,
-    'YFINANCE_FALLBACK',
+    %(data_source)s,
     %(raw_facts)s,
     %(source_file)s,
     %(filing_available_at)s,
@@ -79,7 +79,7 @@ ON CONFLICT (symbol, period_end, is_consolidated) DO UPDATE SET
     free_cash_flow = EXCLUDED.free_cash_flow,
     total_debt = EXCLUDED.total_debt,
     total_equity = EXCLUDED.total_equity,
-    data_source = 'YFINANCE_FALLBACK',
+    data_source = EXCLUDED.data_source,
     raw_facts = EXCLUDED.raw_facts,
     source_file = EXCLUDED.source_file,
     filing_available_at = EXCLUDED.filing_available_at,
@@ -254,6 +254,7 @@ def parse_yfinance_statements(
                 "free_cash_flow": _to_crores(fcf_abs),
                 "total_debt": _to_crores(total_debt_abs),
                 "total_equity": _to_crores(total_equity_abs),
+                "data_source": "YFINANCE_FALLBACK",
                 "raw_facts": {
                     "provider": "yfinance",
                     "filing_date_estimated": True,
@@ -275,10 +276,148 @@ def upsert_fallback_records(
     written = 0
     with conn.cursor() as cur:
         for rec in records:
-            payload = {**rec, "raw_facts": Jsonb(rec["raw_facts"])}
+            payload = {
+                **rec,
+                "data_source": rec.get("data_source") or "YFINANCE_FALLBACK",
+                "raw_facts": Jsonb(rec["raw_facts"]),
+            }
             cur.execute(UPSERT_FALLBACK_SQL, payload)
             written += cur.rowcount
     return written
+
+
+def fetch_exchange_api_quarterly_fallback(
+    symbol: str,
+    *,
+    is_bank: bool = False,
+) -> list[dict[str, Any]]:
+    """Fallback via Scrapling capturing NSE public corporate financial-results XBRL XML.
+
+    Tagged `data_source = 'EXCHANGE_API_FALLBACK'` (never overwrites `EXCHANGE_XBRL`).
+    """
+    import json
+
+    from nse_xbrl import FilingResult
+
+    from extensions.scrapling_client import fetch_fast, fetch_stealth_json
+    from extensions.xbrl_ingest import _extract_raw_fact
+
+    sym = symbol.strip().upper()
+    url = (
+        f"https://www.nseindia.com/api/integrated-filing-results"
+        f"?index=equities&symbol={sym}"
+    )
+    raw = fetch_fast(url, warmup_url="https://www.nseindia.com", timeout_sec=15)
+    data: Any = None
+    if raw:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            data = None
+    if not data:
+        data = fetch_stealth_json(
+            f"https://www.nseindia.com/get-quotes/equity?symbol={sym}",
+            "integrated-filing-results",
+            timeout_ms=30000,
+        )
+    if not data:
+        return []
+    items = (
+        data.get("data", [])
+        if isinstance(data, dict)
+        else (data if isinstance(data, list) else [])
+    )
+
+    # Pick up to 4 most recent Consolidated financial filings (fallback to Standalone if needed)
+    chosen: dict[date, dict[str, Any]] = {}
+    for pref in ("Consolidated", "Standalone"):
+        for item in items:
+            if "financ" not in str(item.get("type") or "").lower():
+                continue
+            cons = str(item.get("consolidated") or "").strip()
+            if cons.lower() != pref.lower():
+                continue
+            xbrl_url = str(item.get("xbrl") or "").strip()
+            if not xbrl_url.startswith("http"):
+                continue
+            raw_end = str(item.get("qe_Date") or item.get("toDate") or "").strip()
+            p_end: Optional[date] = None
+            for fmt in ("%d-%b-%Y", "%d-%B-%Y", "%Y-%m-%d"):
+                try:
+                    p_end = datetime.strptime(raw_end[:11], fmt).date()
+                    break
+                except ValueError:
+                    continue
+            if p_end is not None and p_end not in chosen:
+                chosen[p_end] = item
+
+    out: list[dict[str, Any]] = []
+    for p_end in sorted(chosen.keys(), reverse=True)[:4]:
+        item = chosen[p_end]
+        xbrl_url = str(item.get("xbrl") or "").strip()
+        is_cons = str(item.get("consolidated") or "").lower() == "consolidated"
+        xml_text = fetch_fast(xbrl_url, timeout_sec=20)
+        if not xml_text:
+            continue
+        try:
+            parsed = FilingResult.from_xbrl(xml_text, symbol=sym, is_consolidated=is_cons)
+        except Exception:
+            continue
+        raw_facts = dict(parsed.raw_facts or {})
+        rev_val = parsed.q_revenue
+        pat_val = parsed.q_pat
+        ebitda_val = None if is_bank else parsed.q_ebitda
+        if rev_val is None:
+            for bank_key in ("InterestEarned", "TotalIncome"):
+                cand = _extract_raw_fact(raw_facts, bank_key)
+                if cand is not None:
+                    rev_val = cand
+                    raw_facts["taxonomy"] = "BANKING"
+                    break
+        if pat_val is None:
+            for pat_key in (
+                "NetProfitLossForPeriod",
+                "ProfitLossForPeriod",
+                "ProfitLossForThePeriod",
+            ):
+                cand = _extract_raw_fact(raw_facts, pat_key)
+                if cand is not None:
+                    pat_val = cand
+                    break
+        rev = _to_dec(rev_val)
+        pat = _to_dec(pat_val)
+        if rev is None and pat is None:
+            continue
+        ebitda = _to_dec(ebitda_val)
+        assets = _to_dec(parsed.bs_total_assets)
+        de_ratio = _to_dec(parsed.debt_equity_ratio)
+        actual_end = parsed.period_end or p_end
+        est_avail = actual_end + timedelta(days=45)
+        raw_facts["provider"] = "nse_integrated_xbrl_api"
+        raw_facts["filing_date_estimated"] = True
+        out.append(
+            {
+                "symbol": sym,
+                "period_end": actual_end,
+                "is_consolidated": True,
+                "revenue": _q2(rev) if rev is not None else None,
+                "pat": _q2(pat) if pat is not None else None,
+                "ebitda": _q2(ebitda) if ebitda is not None else None,
+                "total_assets": _q2(assets) if assets is not None else None,
+                "debt_equity_ratio": _q4(de_ratio) if de_ratio is not None else None,
+                "operating_cash_flow": None,
+                "free_cash_flow": None,
+                "total_debt": None,
+                "total_equity": None,
+                "data_source": "EXCHANGE_API_FALLBACK",
+                "raw_facts": raw_facts,
+                "source_file": xbrl_url.rsplit("/", 1)[-1],
+                "filing_available_at": datetime(
+                    est_avail.year, est_avail.month, est_avail.day, tzinfo=timezone.utc
+                ),
+            }
+        )
+    return out
 
 
 def _is_bank_symbol(symbol: str) -> bool:
@@ -339,6 +478,22 @@ def sync_company_financials(
         yearly_cashflow_df=cf_y,
         is_bank=_is_bank_symbol(sym),
     )
+
+    latest_yf_date = max((r["period_end"] for r in records), default=None)
+    stale_cutoff = date.today() - timedelta(days=180)
+    used_exchange_api = False
+    if latest_yf_date is None or latest_yf_date < stale_cutoff:
+        api_records = fetch_exchange_api_quarterly_fallback(
+            sym,
+            is_bank=_is_bank_symbol(sym),
+        )
+        if api_records:
+            existing_dates = {r["period_end"] for r in records}
+            for api_rec in api_records:
+                if api_rec["period_end"] not in existing_dates:
+                    records.append(api_rec)
+            used_exchange_api = True
+
     if not records:
         return {"symbol": sym, "status": "NO_DATA", "rows_written": 0}
 
@@ -351,4 +506,10 @@ def sync_company_financials(
             rclient.setex(cache_key, CACHE_TTL_SECONDS, "1")
         except Exception:
             pass
-    return {"symbol": sym, "status": "OK", "rows_parsed": len(records), "rows_written": written}
+    return {
+        "symbol": sym,
+        "status": "OK",
+        "rows_parsed": len(records),
+        "rows_written": written,
+        "used_exchange_api_fallback": used_exchange_api,
+    }

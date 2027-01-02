@@ -216,3 +216,17 @@ ALTER TABLE quarterly_financials
     ADD COLUMN IF NOT EXISTS total_debt NUMERIC(18, 2);
 ALTER TABLE quarterly_financials
     ADD COLUMN IF NOT EXISTS total_equity NUMERIC(18, 2);
+
+CREATE TABLE IF NOT EXISTS daily_delivery_stats (
+    symbol TEXT NOT NULL,
+    trade_date DATE NOT NULL,
+    close_price NUMERIC(14, 2),
+    traded_qty BIGINT,
+    deliverable_qty BIGINT,
+    delivery_pct NUMERIC(8, 2),
+    avg_20d_delivery_pct NUMERIC(8, 2),
+    delivery_signal TEXT NOT NULL DEFAULT 'NO_DELIVERY_DATA',
+    source TEXT NOT NULL DEFAULT 'nse_bhavdata_full',
+    fetched_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (symbol, trade_date)
+);

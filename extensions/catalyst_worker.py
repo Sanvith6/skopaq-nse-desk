@@ -341,16 +341,31 @@ async def fetch_candidates(
 
     async with AsyncWebCrawler(config=browser_config) as crawler:
         for candidate in article_candidates:
+            md_text = ""
+            reason: Optional[str] = None
             try:
                 res = await crawler.arun(url=candidate.url, config=run_config)
+                md_text = extract_markdown(res)
+                reason = is_rejected_result(res, md_text)
             except Exception as exc:
-                stats.rejected_blocked_or_empty += 1
-                print(f"[REJECT] {candidate.symbol} | {candidate.url} | exception: {exc}")
-                continue
+                reason = f"exception: {exc}"
 
-            md_text = extract_markdown(res)
-            reason = is_rejected_result(res, md_text)
             if reason is not None:
+                fallback_md = _scrapling_article_fallback(candidate.url)
+                if fallback_md:
+                    rows.append(
+                        CatalystRow(
+                            symbol=candidate.symbol,
+                            source=candidate.source,
+                            title=candidate.title,
+                            url=candidate.url,
+                            published_at=candidate.published_at,
+                            fetched_at=datetime.now(timezone.utc),
+                            body_markdown=fallback_md[:MAX_BODY_CHARS],
+                        )
+                    )
+                    stats.fetched_ok += 1
+                    continue
                 stats.rejected_blocked_or_empty += 1
                 print(f"[REJECT] {candidate.symbol} | {candidate.url} | {reason}")
                 continue
@@ -369,6 +384,26 @@ async def fetch_candidates(
             stats.fetched_ok += 1
 
     return rows
+
+
+def _scrapling_article_fallback(url: str) -> str:
+    """Fallback via Scrapling (Tier A -> Tier B) when Crawl4AI hits a block page."""
+    try:
+        from extensions.scrapling_client import fetch_fast, fetch_stealth_html, is_block_page
+    except Exception:
+        return ""
+    html = fetch_fast(url, timeout_sec=15)
+    if not html or is_block_page(html):
+        html = fetch_stealth_html(url, timeout_ms=25000)
+    if not html or is_block_page(html):
+        return ""
+    # Strip tags minimally without adding dependencies
+    text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) < MIN_MARKDOWN_CHARS:
+        return ""
+    return text[:MAX_BODY_CHARS]
 
 
 def persist_rows(db_dsn: str, rows: list[CatalystRow], stats: RunStats) -> None:

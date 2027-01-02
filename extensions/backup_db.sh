@@ -11,6 +11,11 @@ TMP_FILE="${OUT_FILE}.tmp"
 mkdir -p "${BACKUP_DIR}"
 cd "${REPO_ROOT}"
 
+PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
+# shellcheck source=extensions/_wait_for_infra.sh
+source "${REPO_ROOT}/extensions/_wait_for_infra.sh"
+wait_for_infra 60
+
 docker compose -f extensions/docker-compose.infra.yml exec -T postgres \
   pg_dump -U trader market_intel | gzip > "${TMP_FILE}"
 

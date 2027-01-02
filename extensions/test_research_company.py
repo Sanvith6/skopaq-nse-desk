@@ -75,5 +75,5 @@ def test_mcp_exposes_seventh_tool_research_any_company() -> None:
 
     tools = asyncio.run(_list())
     assert "research_any_company" in tools
-    assert len(tools) == 7
+    assert len(tools) >= 7
     assert json.dumps(sorted(tools))

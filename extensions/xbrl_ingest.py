@@ -153,7 +153,7 @@ def parse_xbrl_file(path: Path, *, is_consolidated: bool = True) -> FinancialRec
                 raw_facts["taxonomy"] = "BANKING"
                 break
     if pat_val is None:
-        for pat_key in ("NetProfitLossForPeriod", "ProfitLossForPeriod"):
+        for pat_key in ("NetProfitLossForPeriod", "ProfitLossForPeriod", "ProfitLossForThePeriod"):
             cand = _extract_raw_fact(raw_facts, pat_key)
             if cand is not None:
                 pat_val = cand
